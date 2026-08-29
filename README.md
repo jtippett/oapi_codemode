@@ -233,7 +233,11 @@ credential was attached, so the 401 isn't about credential staleness.
   credential is re-sent.
 - `[:oapi_codemode, :request, :error]` — measurements `%{duration}`, metadata
   `%{api, operation, method, error}`, where `error` is the failing phase
-  (`:match`, `:policy`, `:validate`, `:credentials`, `:transport`).
+  (`:match`, `:policy`, `:resolve`, `:validate`, `:credentials`,
+  `:transport`). `:resolve` is the spec store failing to hand back an
+  operation the search index lists, or handing back one that disagrees with
+  it — our storage, not the model's request, so the message crossing back to
+  the sandbox is fixed and the store's own reason goes to `Logger`.
 
 No metadata field ever carries a credential.
 
@@ -292,6 +296,14 @@ No metadata field ever carries a credential.
   `:warn` (logs and proceeds), or `:off`.
 - `max_response_bytes` — upstream response body cap surfaced to the
   sandbox (default `200_000`). A byte cap, not a character cap.
+- `max_resolve_bytes` — cap on the spec bytes one request may resolve
+  (default `5_000_000`). Its sibling above bounds what comes back from the
+  API; this one bounds what comes back from the spec store. Each stored row
+  is capped at 1 MB, but a request resolves an operation's whole transitive
+  `$ref` closure, and nothing else caps that aggregate. Over-budget subtrees
+  arrive as `{"$truncated": true}`, which validation reads as "no schema
+  here" and lets through — a guardrail against a pathological spec, not a
+  reason to refuse the model's request.
 
 ## Tool options and host context
 

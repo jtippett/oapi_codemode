@@ -1,7 +1,9 @@
 defmodule OapiCodemode.ProxyTest do
   use ExUnit.Case, async: true
   import ExUnit.CaptureLog
-  alias OapiCodemode.{Proxy, ApiConfig, Fixtures, Operation, StoreFixtures}
+  alias OapiCodemode.{Proxy, ApiConfig, Fixtures, Operation, Resolve, StoreFixtures}
+  alias OapiCodemode.SpecStore.ETS
+  alias OapiCodemode.StoreDoubles.{Counting, Faulty}
 
   defmodule StaticResolver do
     @behaviour OapiCodemode.Credentials
@@ -1062,6 +1064,241 @@ defmodule OapiCodemode.ProxyTest do
                )
 
       assert msg =~ "duplicate"
+    end
+  end
+
+  # The store is read once per request, for the one operation the index
+  # matched — after the policy checks, under a byte budget, and never trusted
+  # to agree with the index it was matched through.
+  describe "the per-request store read" do
+    setup do
+      {{ETS, table}, ref} = StoreFixtures.store(Fixtures.clean_3_1())
+
+      config = %ApiConfig{base_url: "https://petstore.example.com/v1"}
+
+      ctx = %{
+        resolver: NoAuthResolver,
+        context: %{},
+        policy: :all,
+        req_options: [plug: {Req.Test, OapiCodemodeStub}]
+      }
+
+      %{
+        table: table,
+        ref: ref,
+        entry: StoreFixtures.entry({{ETS, table}, ref}, config),
+        ctx: ctx
+      }
+    end
+
+    defp with_store(entry, store), do: %{entry | store: store}
+
+    defp with_resolve_budget(entry, bytes),
+      do: %{entry | config: %{entry.config | max_resolve_bytes: bytes}}
+
+    # I2: the read-only refusal reads the matched operation's method off the
+    # index entry, so it lands before the store is touched at all.
+    test "a method the read-only policy refuses costs no store read", %{
+      entry: entry,
+      table: table,
+      ctx: ctx
+    } do
+      counting = Counting.new(table)
+
+      Req.Test.stub(OapiCodemodeStub, fn _conn -> flunk("no HTTP should happen") end)
+
+      assert {:error, %{phase: :policy, message: msg}} =
+               Proxy.request(
+                 with_store(entry, counting),
+                 "petstore",
+                 %{"method" => "DELETE", "path" => "/pets/42"},
+                 %{ctx | policy: :read_only}
+               )
+
+      assert msg =~ "DELETE requests are not allowed"
+      assert Counting.calls(counting) == []
+    end
+
+    test "a header the passthrough allowlist refuses costs no store read", %{
+      entry: entry,
+      table: table,
+      ctx: ctx
+    } do
+      counting = Counting.new(table)
+
+      assert {:error, %{phase: :policy}} =
+               Proxy.request(
+                 with_store(entry, counting),
+                 "petstore",
+                 %{
+                   "method" => "GET",
+                   "path" => "/pets/42",
+                   "headers" => %{"x-not-allowed" => "1"}
+                 },
+                 ctx
+               )
+
+      assert Counting.calls(counting) == []
+    end
+
+    test "an allowed request reads exactly the one operation it matched", %{
+      entry: entry,
+      table: table,
+      ctx: ctx
+    } do
+      counting = Counting.new(table)
+      Req.Test.stub(OapiCodemodeStub, fn conn -> Req.Test.json(conn, %{}) end)
+
+      assert {:ok, %{status: 200}} =
+               Proxy.request(
+                 with_store(entry, counting),
+                 "petstore",
+                 %{"method" => "DELETE", "path" => "/pets/42"},
+                 ctx
+               )
+
+      assert Counting.calls(counting) == [{:operation, "deletePet"}]
+    end
+
+    # I1: `max_resolve_bytes` bounds the closure the request resolves, which
+    # per-row caps cannot — a row is ≤ 1 MB, an operation's transitive `$ref`
+    # closure is not.
+    test "a resolve budget smaller than the closure truncates the schema", %{
+      table: table,
+      ref: ref
+    } do
+      assert {:ok, resolved} =
+               Resolve.operation({ETS, table}, ref, "createPet",
+                 for: :request,
+                 max_bytes: 100
+               )
+
+      assert resolved.request_body["schema"] == %{"$truncated" => true}
+    end
+
+    # Guardrail, not firewall: over budget, the schema the validator would
+    # have checked against is gone, so the body it would have rejected goes
+    # out. The request the model asked for still happens; what is lost is our
+    # ability to second-guess it.
+    test "a truncated schema validates as no schema, and the request is sent", %{
+      entry: entry,
+      ctx: ctx
+    } do
+      Req.Test.stub(OapiCodemodeStub, fn conn ->
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+        assert raw == "{}"
+        Req.Test.json(conn, %{"ok" => true})
+      end)
+
+      assert {:ok, %{status: 200}} =
+               Proxy.request(
+                 with_resolve_budget(entry, 100),
+                 "petstore",
+                 %{"method" => "POST", "path" => "/pets", "body" => %{}},
+                 ctx
+               )
+    end
+
+    test "the same body is rejected when the schema fits the budget", %{entry: entry, ctx: ctx} do
+      Req.Test.stub(OapiCodemodeStub, fn _conn -> flunk("no HTTP should happen") end)
+
+      assert {:error, %{phase: :validate, message: msg}} =
+               Proxy.request(
+                 entry,
+                 "petstore",
+                 %{"method" => "POST", "path" => "/pets", "body" => %{}},
+                 ctx
+               )
+
+      assert msg =~ "name"
+    end
+
+    # I3: the index said this operation exists. A store that cannot produce
+    # it is our storage failing, so the phase names the read rather than the
+    # match, and the model gets a fixed message.
+    test "an operation the index lists but the store cannot produce is a :resolve error", %{
+      entry: entry,
+      table: table,
+      ctx: ctx
+    } do
+      entry =
+        with_store(entry, Faulty.new(table, operation: fn _real -> {:error, :not_found} end))
+
+      Req.Test.stub(OapiCodemodeStub, fn _conn -> flunk("no HTTP should happen") end)
+
+      log =
+        capture_log(fn ->
+          assert {:error, %{phase: :resolve, message: msg}} =
+                   Proxy.request(
+                     entry,
+                     "petstore",
+                     %{"method" => "GET", "path" => "/pets/42"},
+                     ctx
+                   )
+
+          assert msg == "operation getPet could not be read from the spec"
+        end)
+
+      assert log =~ "resolving getPet failed"
+    end
+
+    test "a store's own error reason is logged, never returned", %{
+      entry: entry,
+      table: table,
+      ctx: ctx
+    } do
+      reason = {:pool_dead, "postgres://root:hunter2@db.internal/gentility"}
+
+      entry = with_store(entry, Faulty.new(table, operation: fn _real -> {:error, reason} end))
+
+      log =
+        capture_log(fn ->
+          assert {:error, %{phase: :resolve, message: msg}} =
+                   Proxy.request(
+                     entry,
+                     "petstore",
+                     %{"method" => "GET", "path" => "/pets/42"},
+                     ctx
+                   )
+
+          refute msg =~ "hunter2"
+          refute msg =~ "pool_dead"
+        end)
+
+      assert log =~ "hunter2"
+    end
+
+    # M7: the matcher bound "42" to {petId} against the *index* entry's
+    # template. A row that disagrees about the path would have those bindings
+    # substituted into a different template — a credentialed request to a URL
+    # the model never named.
+    test "a stored operation whose path disagrees with the index is a :resolve error", %{
+      entry: entry,
+      table: table,
+      ctx: ctx
+    } do
+      lying =
+        Faulty.new(table,
+          operation: fn {:ok, op} -> {:ok, %{op | path: "/pets/{petId}/secrets"}} end
+        )
+
+      Req.Test.stub(OapiCodemodeStub, fn _conn -> flunk("no HTTP should happen") end)
+
+      log =
+        capture_log(fn ->
+          assert {:error, %{phase: :resolve, message: msg}} =
+                   Proxy.request(
+                     with_store(entry, lying),
+                     "petstore",
+                     %{"method" => "GET", "path" => "/pets/42"},
+                     ctx
+                   )
+
+          assert msg == "operation getPet is inconsistent in the spec store"
+        end)
+
+      assert log =~ "spec store is inconsistent for getPet"
+      assert log =~ "/pets/{petId}/secrets"
     end
   end
 end

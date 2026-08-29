@@ -9,6 +9,18 @@ defmodule OapiCodemode.ApiConfig do
             validate: :strict,
             # max upstream response body bytes surfaced to the sandbox
             max_response_bytes: 200_000,
+            # max resolved bytes one request's operation closure may cost.
+            # Sibling of max_response_bytes: that one bounds what comes back
+            # from the API, this one bounds what comes back from the SPEC
+            # STORE. Decomposition caps each stored row at 1 MB, but a request
+            # resolves a whole `$ref` closure — parameters plus request body,
+            # transitively — and nothing caps the aggregate, so an operation
+            # naming a hundred large schemas would resolve a hundred megabytes
+            # per call. Over-budget subtrees come back as `%{"$truncated" =>
+            # true}` (see `OapiCodemode.Resolve`), which the validator treats
+            # as "no schema here" — a guardrail, not a firewall, so a request
+            # is still sent rather than refused over our own ceiling.
+            max_resolve_bytes: 5_000_000,
             # header names sandbox code may set via the request options'
             # "headers" map (matched case-insensitively, forwarded downcased) —
             # e.g. ["idempotency-key"]. Anything not listed is a policy error,

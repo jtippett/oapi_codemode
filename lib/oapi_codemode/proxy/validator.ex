@@ -19,13 +19,23 @@ defmodule OapiCodemode.Proxy.Validator do
   not covered by the schema passes through unchanged.
   """
 
-  alias OapiCodemode.Operation
+  alias OapiCodemode.{Operation, Resolve}
+
+  @typedoc """
+  What validation reads: `parameters` and `request_body`.
+
+  A *resolved* operation (`OapiCodemode.Resolve.operation/4`) is a plain map,
+  not an `%OapiCodemode.Operation{}` — refs followed, markers possible — and
+  it is what the proxy validates. The struct is accepted too, for the
+  conformance and parity suites that hold stored operations.
+  """
+  @type operation :: Operation.t() | Resolve.resolved()
 
   @spec validate(
-          Operation.t(),
+          operation(),
           %{optional(:query) => map(), optional(:body) => term(), optional(:path_params) => map()}
         ) :: :ok | {:error, String.t()}
-  def validate(%Operation{} = op, request \\ %{}) do
+  def validate(op, request \\ %{}) when is_map(op) do
     path_params = Map.get(request, :path_params) || %{}
     query = Map.get(request, :query) || %{}
     body = Map.get(request, :body)

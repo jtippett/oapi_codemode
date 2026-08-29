@@ -3,6 +3,7 @@ defmodule OapiCodemode.RegistryTest do
 
   alias OapiCodemode.{ApiConfig, Fixtures, Ingest, Registry, SpecStore, StoreFixtures}
   alias OapiCodemode.SpecStore.{ETS, Meta, OperationSummary}
+  alias OapiCodemode.StoreDoubles.Faulty
 
   # A store that reports an index too big to splice. `index/2` raises: the
   # cap exists so that those bytes are never read, let alone encoded.
@@ -169,6 +170,22 @@ defmodule OapiCodemode.RegistryTest do
   test "a store error passes through unread", %{reg: reg, spec: {store, {_spec_id, version}}} do
     assert {:error, :not_found} =
              Registry.register(reg, "petstore", {store, {"nope", version}}, %ApiConfig{})
+  end
+
+  # The other end of the same contract: `meta/2` answered, the cap allowed
+  # the size it reported, and `index/2` failed anyway. That reason is the
+  # store's own trouble — pass it up unread rather than register a binding
+  # whose index the registry never received.
+  test "an index/2 error under the cap passes through unread", %{
+    reg: reg,
+    spec: {{ETS, table}, ref}
+  } do
+    store = Faulty.new(table, index: fn _real -> {:error, {:pool_dead, :boom}} end)
+
+    assert {:error, {:pool_dead, :boom}} =
+             Registry.register(reg, "petstore", {store, ref}, %ApiConfig{})
+
+    assert {:error, :unknown_api} = Registry.lookup(reg, "petstore")
   end
 
   # T-I3: the API name becomes a JS identifier in the sandbox

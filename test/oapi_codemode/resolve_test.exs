@@ -2,57 +2,14 @@ defmodule OapiCodemode.ResolveTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias OapiCodemode.{Ingest, Resolve, SpecStore}
+  alias OapiCodemode.{Ingest, Resolve}
   alias OapiCodemode.Ingest.{Deref, Normalize, Parser}
   alias OapiCodemode.SpecStore.ETS
 
-  # A store wrapper that records every component and pointer read, so tests
-  # can assert *how* a resolve talks to the store — one bulk `components/3`
-  # per breadth-first layer — not just what it returns.
-  defmodule CountingStore do
-    @behaviour SpecStore
-
-    def new(table), do: {__MODULE__, {table, start_log()}}
-
-    def calls({__MODULE__, {_table, log}}), do: Agent.get(log, &Enum.reverse(&1))
-
-    @doc "The wrapped table, for wrapping the same store in a second log."
-    def table({__MODULE__, {table, _log}}), do: table
-
-    @impl SpecStore
-    def put({table, _log}, decomposed), do: ETS.put(table, decomposed)
-
-    @impl SpecStore
-    def meta({table, _log}, ref), do: ETS.meta(table, ref)
-
-    @impl SpecStore
-    def index({table, _log}, ref), do: ETS.index(table, ref)
-
-    @impl SpecStore
-    def operation({table, log}, ref, op_id) do
-      record(log, {:operation, op_id})
-      ETS.operation(table, ref, op_id)
-    end
-
-    @impl SpecStore
-    def components({table, log}, ref, keys) do
-      record(log, {:components, keys})
-      ETS.components(table, ref, keys)
-    end
-
-    @impl SpecStore
-    def pointer({table, log}, ref, pointer, max_bytes) do
-      record(log, {:pointer, pointer, max_bytes})
-      ETS.pointer(table, ref, pointer, max_bytes)
-    end
-
-    defp start_log do
-      {:ok, log} = Agent.start_link(fn -> [] end)
-      log
-    end
-
-    defp record(log, call), do: Agent.update(log, &[call | &1])
-  end
+  # The counting store lives in `test/support/store_doubles.ex`: the proxy
+  # asserts on the same log (that a refused request costs no store read), and
+  # one double serves both.
+  alias OapiCodemode.StoreDoubles.Counting, as: CountingStore
 
   @spec_json """
   {

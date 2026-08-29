@@ -1,7 +1,11 @@
 defmodule OapiCodemode.Proxy do
   @moduledoc """
   The validating, credential-injecting request pipeline:
-  match -> policy -> validate -> credentials -> execute -> normalize.
+  match -> policy -> resolve -> validate -> credentials -> execute -> normalize.
+
+  Policy comes before the store read, deliberately: matching and the
+  read-only check both read the registry's cached index, so a request this
+  tool is not allowed to make is refused without touching the spec store.
 
   Requests come from the sandbox as JSON-shaped maps (string keys). Errors
   return `%{phase: atom, message: String.t()}` — phase-tagged so tool-layer
@@ -18,7 +22,7 @@ defmodule OapiCodemode.Proxy do
 
   require Logger
 
-  alias OapiCodemode.{ApiConfig, Credentials, Operation, Resolve}
+  alias OapiCodemode.{ApiConfig, Credentials, Resolve}
   alias OapiCodemode.Ingest.Normalize
   alias OapiCodemode.Proxy.{Matcher, Query, Validator}
   alias OapiCodemode.Registry.Entry
@@ -49,16 +53,18 @@ defmodule OapiCodemode.Proxy do
 
     # M2: the matched operation is threaded out of the pipeline separately so
     # the *error* event can name it too — a failing operation is exactly the
-    # one an operator needs to see on a dashboard.
-    case match(entry, method, path) do
+    # one an operator needs to see on a dashboard. The index entry names it,
+    # so every phase from the match onwards is covered, the store read
+    # included.
+    case match_index(entry, method, path) do
       {:error, err} ->
         emit_error(start, meta, err)
         {:error, err}
 
-      {:ok, op, path_params} ->
-        meta = %{meta | operation: op.id}
+      {:ok, summary, path_params} ->
+        meta = %{meta | operation: summary.id}
 
-        case after_match(entry, api_name, op, path_params, query, body, opts, ctx, meta) do
+        case after_match(entry, api_name, summary, path_params, query, body, opts, ctx, meta) do
           {:ok, resp, retried?} ->
             emit(
               start,
@@ -75,9 +81,16 @@ defmodule OapiCodemode.Proxy do
     end
   end
 
-  defp after_match(entry, api_name, op, path_params, query, body, opts, ctx, meta) do
-    with :ok <- policy(ctx.policy, op.method),
+  # I2: the two policy checks come first, before the operation is read. Both
+  # only need the index entry — the method is on it, and the passthrough
+  # allowlist is config — so a request this tool is not allowed to make costs
+  # zero store reads. Everything after the resolve is unchanged, and so is the
+  # order of the checks among themselves: a header policy error still beats a
+  # validation error.
+  defp after_match(entry, api_name, summary, path_params, query, body, opts, ctx, meta) do
+    with :ok <- policy(ctx.policy, summary.method),
          {:ok, extra_headers} <- passthrough_headers(entry.config, opts),
+         {:ok, op} <- resolve(entry, summary),
          :ok <- validate(entry.config, op, query, body, path_params),
          {:ok, auth, cred} <- credentials(entry, api_name, op, ctx),
          :ok <- reserved_query(query, auth),
@@ -197,13 +210,6 @@ defmodule OapiCodemode.Proxy do
   # with its `$ref`s resolved to what a request needs (parameters and body;
   # responses are `describe`'s business). One operation's schemas, not a
   # dereferenced document.
-  defp match(entry, method, path) do
-    with {:ok, summary, params} <- match_index(entry, method, path),
-         {:ok, op} <- resolve(entry, summary) do
-      {:ok, op, params}
-    end
-  end
-
   defp match_index(entry, method, path) do
     case Matcher.match(entry.meta.summaries, method, path) do
       {:ok, summary, params} ->
@@ -224,10 +230,37 @@ defmodule OapiCodemode.Proxy do
   # is our storage failing, not the model's request — a fixed message, with
   # the reason logged rather than returned (`Resolve` errors are the store's
   # own and may name internals).
+  #
+  # I4: what comes back is `Resolve`'s plain atom-keyed map, not an
+  # `%Operation{}`. The two are different things — a stored operation holds
+  # `$ref`s, a resolved one holds markers and, under `for: :request`, no
+  # `responses` key at all — and struct!-ing the map would have defaulted
+  # `:responses` to nil, which reads as "the document declared none" rather
+  # than "we did not look". Everything downstream of here takes a map.
   defp resolve(entry, summary) do
-    case Resolve.operation(entry.store, entry.ref, summary.id, for: :request) do
+    opts = [for: :request, max_bytes: entry.config.max_resolve_bytes]
+
+    case Resolve.operation(entry.store, entry.ref, summary.id, opts) do
+      {:ok, %{path: path} = resolved} when path == summary.path ->
+        {:ok, resolved}
+
+      # M7: the index and the operation row are two projections of one
+      # document, and the matcher bound path params against the index's
+      # template. A store that disagrees about the path would have us
+      # substitute those bindings into a *different* template and send the
+      # request somewhere the model never named. Refuse; the alternative is a
+      # misdirected call with a credential attached.
       {:ok, resolved} ->
-        {:ok, struct!(Operation, resolved)}
+        Logger.error(
+          "oapi_codemode: spec store is inconsistent for #{summary.id}: the index says " <>
+            "#{summary.path}, the stored operation says #{inspect(resolved.path)}"
+        )
+
+        {:error,
+         %{
+           phase: :resolve,
+           message: "operation #{summary.id} is inconsistent in the spec store"
+         }}
 
       {:error, reason} ->
         Logger.error("oapi_codemode: resolving #{summary.id} failed: #{inspect(reason)}")

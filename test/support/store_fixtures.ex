@@ -7,7 +7,7 @@ defmodule OapiCodemode.StoreFixtures do
   ref. The table is created by the calling process and dies with it.
   """
 
-  alias OapiCodemode.{ApiConfig, Decomposed, Ingest, Operation, Registry, Resolve, SpecStore}
+  alias OapiCodemode.{ApiConfig, Decomposed, Ingest, Registry, Resolve, SpecStore}
   alias OapiCodemode.SpecStore.ETS
 
   @doc "Decomposes `raw` into a fresh ETS store; returns `{store, ref}`."
@@ -79,10 +79,16 @@ defmodule OapiCodemode.StoreFixtures do
     Enum.map(index, &resolved(store, ref, &1.id))
   end
 
-  @doc "One operation of `{store, ref}`, resolved for a request."
+  @doc """
+  One operation of `{store, ref}`, resolved for a request.
+
+  A plain map, exactly what `OapiCodemode.Proxy` hands its own validation and
+  query layers — not an `%Operation{}`, so a test cannot pass on a struct
+  field the request path never has.
+  """
   def resolved(store, ref, op_id) do
     {:ok, resolved} = Resolve.operation(store, ref, op_id, for: :request)
-    struct!(Operation, resolved)
+    resolved
   end
 
   defp put(%Decomposed{} = decomposed) do

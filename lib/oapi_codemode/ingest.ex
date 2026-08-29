@@ -53,6 +53,18 @@ defmodule OapiCodemode.Ingest do
   def decomposer_version, do: @decomposer_version
 
   @doc """
+  The component kinds decomposition keeps, and therefore the kinds a store holds.
+
+  Read-time resolution needs the same list to decide which `$ref`s are a bulk
+  `SpecStore.components/3` read and which have to go the slow way through
+  `SpecStore.pointer/4`: a ref to `#/components/examples/Sample` is not a
+  stored component, so asking for it as one would answer `$unresolved` for
+  something the document plainly has. One list, two readers.
+  """
+  @spec component_kinds() :: [String.t()]
+  def component_kinds, do: @component_kinds
+
+  @doc """
   The slim-index entry for one operation.
 
   This is *the* definition of an index entry, not a copy of one: the

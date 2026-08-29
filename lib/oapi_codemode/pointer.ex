@@ -58,5 +58,14 @@ defmodule OapiCodemode.Pointer do
   @spec escape(String.t()) :: String.t()
   def escape(token), do: token |> String.replace("~", "~0") |> String.replace("/", "~1")
 
-  defp unescape(token), do: token |> String.replace("~1", "/") |> String.replace("~0", "~")
+  @doc """
+  Unescapes one pointer token, for reading a name back out of a pointer.
+
+  The inverse of `escape/1`, public for the same reason: `OapiCodemode.Resolve`
+  has to decide whether `"#/components/schemas/Foo~1Bar"` names the stored
+  component `"Foo/Bar"`, and a second copy of the escaping rules is exactly
+  what this module exists to prevent.
+  """
+  @spec unescape(String.t()) :: String.t()
+  def unescape(token), do: token |> String.replace("~1", "/") |> String.replace("~0", "~")
 end

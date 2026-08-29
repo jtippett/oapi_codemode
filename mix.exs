@@ -1,7 +1,7 @@
 defmodule OapiCodemode.MixProject do
   use Mix.Project
 
-  @version "0.4.0"
+  @version "0.5.0"
   @source_url "https://github.com/jtippett/oapi_codemode"
 
   def project do
@@ -18,7 +18,15 @@ defmodule OapiCodemode.MixProject do
       package: package(),
       source_url: @source_url,
       homepage_url: @source_url,
-      docs: [main: "readme", extras: ["README.md"]]
+      docs: docs()
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      extras: ["README.md", "CHANGELOG.md"],
+      source_ref: "v#{@version}"
     ]
   end
 
@@ -72,7 +80,13 @@ defmodule OapiCodemode.MixProject do
   defp package do
     [
       licenses: ["MIT"],
-      links: %{"GitHub" => @source_url}
+      links: %{"GitHub" => @source_url},
+      # Spelled out rather than left to hex's defaults: `lib` ships
+      # `OapiCodemode.SpecStoreCase` and `Executor.Mock` on purpose (hosts run
+      # the conformance suite and the mock executor against their own code),
+      # while `test/support` — which `elixirc_paths/1` compiles in :test — must
+      # not ship, and neither must `docs/`.
+      files: ["lib", "priv", "mix.exs", "README.md", "CHANGELOG.md", "LICENSE"]
     ]
   end
 end

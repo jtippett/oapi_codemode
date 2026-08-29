@@ -18,8 +18,10 @@
 > `OapiCodemode.SpecStoreCase`. `ingest_and_register/4` is unchanged from the
 > outside and remains the one-call path for a small spec. Everything about
 > scoping, credentials, tool naming and deployment still holds. Full detail:
-> `CHANGELOG.md` and `OapiCodemode.SpecStore`. This file gets a full rewrite;
-> until then treat every `%Artifact{}` below as `{store, ref}`.
+> `CHANGELOG.md` and `OapiCodemode.SpecStore`. The dep versions and the
+> search/`describe` shape below have been corrected for 0.5.0; the rest of
+> the guide is 0.4.0-era prose that still reads true. This file gets a full
+> rewrite when the ele integration is next picked up.
 
 Guide for a session working in the ele repo (`elephants-labs/ele-core`,
 locally `~/Desktop/elephants/ele`). It assumes ele context but zero
@@ -38,9 +40,12 @@ Two LLM tools generated from dropped-in OpenAPI specs, Cloudflare
 search-and-execute style:
 
 - `search_apis` — the model submits a JS async arrow function that runs in a
-  no-network JS sandbox (`Executor.SafeJS`) against the dereferenced specs as data
-  (`specs.<name>.paths[...]`). Only what the function returns enters model
-  context (token-capped with an instructive truncation trailer).
+  no-network JS sandbox (`Executor.SafeJS`) against each spec's slim
+  operation index as data (`specs.<name>.operations`), then calls
+  `await specs.<name>.describe(id | [ids])` for the schemas of the few
+  operations it picked — a metered host round trip into the spec store. Only
+  what the function returns enters model context (token-capped with an
+  instructive truncation trailer).
 - `execute_api_code` — the model's JS calls
   `apis.<name>.request({method, path, query, body})`. Each call is
   intercepted, matched + validated against the spec in Elixir, credentialed
@@ -51,7 +56,7 @@ search-and-execute style:
 
 ```elixir
 # deps (both on hex; ex_safejs is an optional dep you add yourself):
-{:oapi_codemode, "~> 0.4.0"},
+{:oapi_codemode, "~> 0.5.0"},
 {:ex_safejs, "~> 0.3.1"}
 
 # supervision:
@@ -115,7 +120,10 @@ errors in general; the execute result envelope is `{"calls": [...], "logs":
 — surface it in tool-call UI if you can; a call that was in flight when a
 run died stays in that log as `{"status": "in_flight"}` rather than
 vanishing; `OapiCodemode.Executor.Mock` (in lib, deliberately) lets ele's
-tests run without a JS engine at all.
+tests run without a JS engine at all — its `env.callbacks` are named,
+arity-1 functions over the argument list guest code would have passed, so a
+test calls `env.callbacks.request.(["stripe", %{"method" => "GET", "path" =>
+"/v1/charges"}])`.
 
 **Registry scope is a host decision, not a library one.** The example above
 uses one boot-time registry for the whole app — fine when every caller is
@@ -134,7 +142,7 @@ wrong).
 
 ### 1. Add the deps and supervision
 
-Add `{:oapi_codemode, "~> 0.4.0"}` and `{:ex_safejs, "~> 0.3.1"}` (the
+Add `{:oapi_codemode, "~> 0.5.0"}` and `{:ex_safejs, "~> 0.3.1"}` (the
 optional engine dep the recommended executor needs), start a `Registry` in
 ele's supervision tree. Done when ele compiles and boots with the registry
 running.
@@ -167,8 +175,8 @@ Mapping:
 | `ExecuteApiMutations` | `execute_api_mutations`, `policy: :all` | `:mutating` |
 
 Glue per module: call `OapiCodemode.tools/1` **once per process/turn, not
-per callback** (emission copies artifacts out of ETS — a known cost), find
-your tool by name, and:
+per callback** (emission reads every registration out of ETS and rebuilds
+the descriptions — a known cost), find your tool by name, and:
 
 - `description/0` → the emitted description (ele's optional
   `effective_description/1` fits better if descriptions must track registry

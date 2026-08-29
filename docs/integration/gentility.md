@@ -15,8 +15,9 @@
 > `ingest_and_register/4` is unchanged from the outside and remains the
 > one-call path for a small spec. Everything about scoping, credentials,
 > tool naming and deployment still holds. Full detail: `CHANGELOG.md` and
-> `OapiCodemode.SpecStore`. This file gets a full rewrite; until then treat
-> every `%Artifact{}` below as `{store, ref}`.
+> `OapiCodemode.SpecStore`. The steps below have been corrected for 0.5.0's
+> store binding; the fuller rewrite lands with Part 2 of the gentility
+> integration.
 
 Guide for a session working in the gentility repo (locally
 `~/Desktop/elixir/root`, app `:gentility` — not the gentility-* directories).
@@ -77,7 +78,12 @@ keep the `{adapter_config_id, updated_at} → ref` mapping so repeated loop
 starts don't re-decompose large specs. Register with
 `OapiCodemode.register(reg, slug, {store, ref}, config_opts)`;
 `ingest_and_register/4` remains the one-shot path for callers with no store
-of their own (it puts into a private ETS store the registry owns).
+of their own (it puts into a private ETS store the registry owns). A
+gentility-owned store must be held to `OapiCodemode.SpecStoreCase` — the
+conformance suite ships in the library's `lib/`, so
+`use OapiCodemode.SpecStoreCase` in a gentility test with a `store_fixture/0`
+returning `{Gentility.Integrations.SpecStore.Ecto, Gentility.Repo}` runs the
+same contract tests the ETS store passes.
 
 If a session disagrees with this scoping after seeing current code, that's a
 legitimate call to relitigate with James — but write the reasoning into

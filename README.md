@@ -29,7 +29,7 @@ credentials are attached host-side, after the JS has finished running.
 ```elixir
 def deps do
   [
-    {:oapi_codemode, "~> 0.4.0"},
+    {:oapi_codemode, "~> 0.5.0"},
     # the sandbox engine — ex_safejs is the one we use and prefer
     {:ex_safejs, "~> 0.3.1"}
   ]
@@ -60,6 +60,12 @@ grep summaries, pull out just the operations it needs. This is the same
 idea behind Cloudflare's codemode — let the model write code against
 tools instead of chaining tool calls one at a time — applied to OpenAPI
 specs specifically.
+
+What the sandbox gets is the *index*, not the document. A spec is stored
+decomposed — one row per operation, one per component, every payload `$ref`
+left where the document wrote it — and read one operation at a time, at the
+moment something needs it. See [Search: filter the index, then
+describe](#search-filter-the-index-then-describe).
 
 ## Quickstart
 
@@ -125,14 +131,15 @@ callbacks from Elixir — no JS engine involved. There's a worked example in
 
 ### Registering a spec you already store
 
-`ingest_and_register/4` parses and registers in one call, putting the spec
-into an ETS store the registry owns — fine for a boot-time registry that
-ingests each spec once. Hosts that build a registry more often than that
-(per loop start, per request, ...), or that keep specs in a database, take
-the spec apart once and register the *binding*: `OapiCodemode.ingest/1` is
-the pure decomposition step, `OapiCodemode.SpecStore.put/2` stores the
-pieces, and `OapiCodemode.register/4` registers the `{store, ref}` pair
-without re-parsing anything.
+`ingest_and_register/4` above parses and registers in one call, putting the
+spec into an ETS store the registry owns — fine for a boot-time registry
+that ingests each spec once. Hosts that build a registry more often than
+that (per loop start, per request, ...), or that keep specs in a database,
+take the spec apart once and register the *binding* instead:
+`OapiCodemode.ingest/1` (`Ingest.decompose/1`) is the pure decomposition
+step, `OapiCodemode.SpecStore.put/2` stores the pieces and returns a
+`ref = {spec_id, decomposer_version}`, and `OapiCodemode.register/4`
+registers the `{store, ref}` pair without re-parsing anything.
 
 ```elixir
 store = {OapiCodemode.SpecStore.ETS, MyApp.SpecTable.table()}
@@ -144,17 +151,84 @@ store = {OapiCodemode.SpecStore.ETS, MyApp.SpecTable.table()}
 ```
 
 A registration holds no spec bytes: the registry reads `meta/2` and
-`index/2` once and reads each operation from the store per request. Hosts
-with their own storage implement the `OapiCodemode.SpecStore` behaviour and
-register refs into it. (The one exception is `ingest_and_register/4`, the
-convenience path: with no store of your own it puts the document into an
-ETS table the registry owns, so those bytes do live in the registry
-process. It collects a projection once no binding references it.)
+`index/2` once, caches the slim index, and reads each operation from the
+store per call — against the `ref` it was built on, so a newer projection of
+the same document cannot change what a running loop sees. (The one exception
+is `ingest_and_register/4`, the convenience path: with no store of your own
+it puts the document into an ETS table the registry owns, so those bytes do
+live in the registry process. That store is the one the registry may collect
+from — it frees a projection no live binding names, on re-registration and
+on a refused registration. A host that wants a retention policy of its own
+makes its own store with `OapiCodemode.SpecStore.ETS.new/0`.)
+
+Hosts with their own storage implement the `OapiCodemode.SpecStore`
+behaviour — `put/2`, `meta/2`, `index/2`, `operation/3`, `components/3`,
+`pointer/4` — and hold it to `OapiCodemode.SpecStoreCase`, the conformance
+suite that ships in `lib/` for exactly that:
+
+```elixir
+defmodule MyApp.SpecStore.EctoConformanceTest do
+  use OapiCodemode.SpecStoreCase, async: true
+
+  defp store_fixture, do: {MyApp.SpecStore.Ecto, MyApp.Repo}
+end
+```
 
 `register/4` takes the same config options as `ingest_and_register/4` (see
 [Registration options](#registration-options)) and returns
 `{:error, {:invalid_config_option, key}}` for an unrecognized one, same as
-`ingest_and_register/4`.
+`ingest_and_register/4`. It also refuses, rather than degrading, when
+neither the config nor the document names a base URL (`:no_base_url`), when
+the slim index alone exceeds 8 MB (`:index_too_large`), when the ref names a
+`decomposer_version` this library did not derive
+(`{:unknown_decomposer_version, version}`), and when the store's `index/2`
+does not encode to the `index_bytes` its own `meta/2` reported
+(`{:index_bytes_mismatch, spliced, reported}`).
+
+## Search: filter the index, then describe
+
+Both steps happen inside one `search_apis` call. The sandbox receives
+`specs.<api>` as `{operations, describe}`:
+
+```ts
+declare const specs: Record<string, {
+  operations: Operation[];                                      // the slim index
+  describe(ids: string): Promise<Described | Failed>;
+  describe(ids: string[]): Promise<Array<Described | Failed>>;
+}>;
+```
+
+`operations` is the whole index as plain data — `{id, method, path, summary,
+tags, params}` per operation, where `params` is each parameter's `{name, in,
+required}` identity, and no schemas anywhere. The model filters it in JS,
+then `await specs.<api>.describe(id | [ids])` returns the ones it picked in
+full: `parameters` with schemas, `requestBody`, `responses`, `security`,
+plus `description` and `deprecated`. Each `describe` is a host round trip
+that resolves that operation's `$ref`s out of the spec store; no document is
+ever spliced into the sandbox.
+
+`describe` is metered, and the numbers live in
+`OapiCodemode.Tools.describe_limits/0` — the tool description reads them
+from there, so what the model is told is what the callback enforces:
+
+- **10 ids per call.** A bigger batch is refused whole, per id, and reads
+  nothing.
+- **One call per id** against the run's `:max_calls` (default 100), so an
+  array of five ids costs five.
+- **512 KB of resolved JSON per search run**, after which every `describe`
+  answers `{id, error: "describe budget exhausted"}`.
+
+Metering is checked before anything is read, so a guest looping over
+`describe` past its budget buys no registry lookups and no store reads.
+
+Refusals are *data*, never thrown: an unknown id comes back as
+`{id, error}` naming the nearest ids by Jaro distance, and an array of ids
+always answers an array of the same length in the same order, one entry per
+id — so `.map()` over the result is safe even when some ids were refused.
+Within a returned schema, three markers say where the document could not be
+followed: `{"$circular": name}` for a recursive schema, `{"$unresolved":
+ref}` for a ref the document does not define (or an external one), and
+`{"$truncated": true}` for a subtree too big for the run's remaining budget.
 
 ## Credential resolver
 
@@ -467,6 +541,23 @@ string and the `env` whose named callbacks (`callbacks.request`,
 `callbacks.describe`) you can invoke directly — each takes the argument
 list guest code would have passed. It
 ships in `lib/` so downstream hosts can point their whole test env at it.
+
+### Writing your own executor
+
+Two things in `OapiCodemode.Executor` are easy to miss, and both are silent
+failures if you miss them. `env.callbacks` is a map of *name* to an
+**arity-1** function over the JSON-decoded argument list (`fn [api_name,
+opts] -> ... end`), and you must expose each one to the guest as
+`host.<name>(...args)` — one `host` object per run whose properties are
+exactly the keys of `env.callbacks`, nothing more (`:request` in an execute
+run, `:describe` in a search run). And `globals["apiNames"]` is not a data
+global but a *build instruction*: read it and build one
+`apis.<name>.request(opts)` binding per name, each forwarding to the
+`:request` callback as `[name, opts]`. Treat it as ordinary data and `apis`
+never exists, so every `execute_api_code` call fails with "apis is not
+defined". Everything else in `globals` is injected as inert JSON, and the
+`specs.<api>` bindings a search run sees are built by `OapiCodemode.Tools`,
+not by you.
 
 ## A complete integration
 

@@ -177,13 +177,25 @@ defmodule OapiCodemode.Ingest.Normalize do
     end)
   end
 
-  defp extract_body(nil), do: nil
+  @doc """
+  Picks the media type a request body should be sent as, and its schema.
+
+  Public because read-time resolution needs the same answer: when `Resolve`
+  follows a `$ref`'d `requestBody` to its component, it must call this
+  function on the resolved body rather than reimplement the JSON-preferring
+  media-type choice. Then a body that was inlined in the document and a
+  body that was referenced produce the identical `%{"required",
+  "content_type", "schema"}` shape by construction, instead of by two
+  implementations agreeing.
+  """
+  @spec extract_body(term()) :: map() | nil
+  def extract_body(nil), do: nil
 
   # A `requestBody` that is itself a Reference Object is kept verbatim: the
   # content type and schema live in the referenced component, and resolving
   # payload refs is read-time work (`Resolve`), not decompose-time work.
   # Dropping it here would lose the body from the stored row for good.
-  defp extract_body(%{"$ref" => ref} = body) when is_binary(ref), do: body
+  def extract_body(%{"$ref" => ref} = body) when is_binary(ref), do: body
 
   # `content` must be a map (media-type -> media object) per the OpenAPI
   # spec; a malformed non-map `content` is treated as no body at all
@@ -191,7 +203,7 @@ defmodule OapiCodemode.Ingest.Normalize do
   # module). Each media object under `content` must itself be a map (its
   # `schema` is read below) — a malformed non-map media object is treated
   # as a media object with no schema, rather than raising.
-  defp extract_body(%{"content" => content} = body) when is_map(content) do
+  def extract_body(%{"content" => content} = body) when is_map(content) do
     fallback = Enum.at(content, 0, {nil, %{}})
 
     {content_type, media} =
@@ -206,7 +218,7 @@ defmodule OapiCodemode.Ingest.Normalize do
     }
   end
 
-  defp extract_body(_), do: nil
+  def extract_body(_), do: nil
 
   defp dedupe_ids(ops) do
     {ops, _seen} =

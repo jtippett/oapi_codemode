@@ -38,6 +38,51 @@ defmodule OapiCodemode.Ingest.NormalizeTest do
     assert Enum.any?(list.parameters, &(&1["name"] == "limit" and &1["required"]))
   end
 
+  describe "extract_body/1" do
+    # Public so read-time resolution reaches the same shape: `Resolve` follows
+    # a `$ref`'d requestBody to its component and calls this on the target,
+    # instead of reimplementing the media-type choice.
+    test "prefers a JSON media type and reports required and schema" do
+      body = %{
+        "required" => true,
+        "content" => %{
+          "text/plain" => %{"schema" => %{"type" => "string"}},
+          "application/vnd.api+json" => %{"schema" => %{"type" => "object"}}
+        }
+      }
+
+      assert Normalize.extract_body(body) == %{
+               "required" => true,
+               "content_type" => "application/vnd.api+json",
+               "schema" => %{"type" => "object"}
+             }
+    end
+
+    test "resolving a referenced body by hand yields the inline body's shape" do
+      component = %{
+        "required" => true,
+        "content" => %{"application/json" => %{"schema" => %{"type" => "object"}}}
+      }
+
+      # What decompose stores for a `$ref`'d body, and what a resolver must do
+      # with it to reach parity with an inline body.
+      assert Normalize.extract_body(%{"$ref" => "#/components/requestBodies/Thing"}) ==
+               %{"$ref" => "#/components/requestBodies/Thing"}
+
+      assert Normalize.extract_body(component) == %{
+               "required" => true,
+               "content_type" => "application/json",
+               "schema" => %{"type" => "object"}
+             }
+    end
+
+    test "a missing or malformed body is nil" do
+      assert Normalize.extract_body(nil) == nil
+      assert Normalize.extract_body("nope") == nil
+      assert Normalize.extract_body(%{"content" => "nope"}) == nil
+    end
+  end
+
   test "operation-level parameter overrides a path-level parameter with the same name+in" do
     spec = %{
       "openapi" => "3.1.0",

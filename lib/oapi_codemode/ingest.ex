@@ -17,7 +17,7 @@ defmodule OapiCodemode.Ingest do
   registration are thin callers of the same function.
   """
 
-  alias OapiCodemode.{Artifact, Decomposed, Ingest, Pointer}
+  alias OapiCodemode.{Artifact, Decomposed, Ingest, Operation, Pointer}
 
   # Cap on the exception message embedded in the `:malformed_spec` error
   # tuple returned by the rescue backstop below. Exception messages can
@@ -51,6 +51,27 @@ defmodule OapiCodemode.Ingest do
   @doc "The decomposer version stored alongside every projection."
   @spec decomposer_version() :: pos_integer()
   def decomposer_version, do: @decomposer_version
+
+  @doc """
+  The slim-index entry for one operation.
+
+  This is *the* definition of an index entry, not a copy of one: the
+  registry's index builder must call this function when it splices the
+  search index into the sandbox, so that the `index_bytes` measured at
+  ingest are the bytes actually spliced. Two independent copies of this
+  shape would let the cap enforced here guard a number nobody sees.
+  """
+  @spec index_entry(Operation.t()) :: map()
+  def index_entry(%Operation{} = op) do
+    %{
+      "id" => op.id,
+      "method" => op.method,
+      "path" => op.path,
+      "summary" => op.summary,
+      "tags" => op.tags,
+      "params" => op.param_index
+    }
+  end
 
   @doc """
   Takes a raw OpenAPI 3.x document apart into `%Decomposed{}`.
@@ -176,25 +197,21 @@ defmodule OapiCodemode.Ingest do
 
   # The slim index is what the sandbox sees, so its size is measured here:
   # the registry refuses an index too large to splice, and refusing at
-  # ingest beats refusing at loop start.
-  defp index_bytes(operations) do
-    operations
-    |> Enum.map(
-      &%{
-        "id" => &1.id,
-        "method" => &1.method,
-        "path" => &1.path,
-        "summary" => &1.summary,
-        "tags" => &1.tags,
-        "params" => &1.param_index
-      }
-    )
-    |> encoded_size()
-  end
+  # ingest beats refusing at loop start. The entry shape lives in
+  # `index_entry/1` precisely so this measures the spliced bytes.
+  defp index_bytes(operations), do: operations |> Enum.map(&index_entry/1) |> encoded_size()
 
   # The proxy picks a scheme by name and reads its type directly
   # (`proxy.ex`), so scheme references are resolved here rather than at
-  # request time. Same markers as `Deref` for what cannot be reached.
+  # request time.
+  #
+  # Unreachable refs get `Deref`'s `%{"$unresolved" => ref}` marker, but the
+  # cycle case deliberately diverges: `Deref` tracks a visited set and emits
+  # `%{"$circular" => name}`, whereas this walk only bounds its hops, so a
+  # self-referential or absurdly chained scheme also ends up `$unresolved`.
+  # That is the safe direction — an unresolved scheme is one the proxy
+  # cannot spend a credential with, which is what a cyclic scheme is — and
+  # a visited set here would buy nothing else.
   defp resolved_security_schemes(doc) do
     case components_map(doc)["securitySchemes"] do
       schemes when is_map(schemes) ->

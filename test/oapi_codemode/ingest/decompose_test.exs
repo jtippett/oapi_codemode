@@ -115,6 +115,79 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
       end
     end
 
+    test "keys are sorted inside objects nested in arrays" do
+      # Sorting has to recurse *through* lists, not stop at them: an array of
+      # parameter objects is the commonest place a spec's key order varies.
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{
+                  "get" => %{
+                    "responses" => %{},
+                    "parameters" => [
+                      %{"schema" => %{"type" => "string"}, "name" => "q", "in" => "query"},
+                      %{"required" => true, "name" => "z", "in" => "path"}
+                    ]
+                  }
+                }
+              }
+            })
+          )
+        )
+
+      assert decomposed.canonical =~
+               ~s("parameters":[{"in":"query","name":"q","schema":{"type":"string"}},) <>
+                 ~s({"in":"path","name":"z","required":true}])
+    end
+
+    test "numbers, booleans and null have a stable canonical form" do
+      # Scalars go through Jason so escaping and float formatting are not
+      # reimplemented — this pins the forms the hash is taken over.
+      raw = """
+      {"openapi":"3.1.0","info":{"title":"T","version":"1"},"paths":{},
+       "components":{"schemas":{"N":{"exp":1e3,"negzero":-0.0,
+       "big":123456789012345678901234567890,"small":-1.5e-7,
+       "yes":true,"no":false,"nothing":null}}}}
+      """
+
+      first = decompose!(raw)
+
+      assert first.canonical =~
+               ~s({"big":123456789012345678901234567890,"exp":1.0e3,"negzero":-0.0,) <>
+                 ~s("no":false,"nothing":null,"small":-1.5e-7,"yes":true})
+
+      again = decompose!(first.canonical)
+
+      assert again.canonical == first.canonical
+      assert again.content_hash == first.content_hash
+    end
+
+    test "non-ASCII keys and values are hash-stable across re-decompose" do
+      first =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{"schemas" => %{"Ω" => %{"naïve" => "café"}}},
+              "paths" => %{
+                "/héllo/{ünïcode}" => %{
+                  "get" => %{"summary" => "日本語 ✓ — ok", "responses" => %{}}
+                }
+              }
+            })
+          )
+        )
+
+      again = decompose!(first.canonical)
+
+      assert first.canonical =~ "日本語 ✓ — ok"
+      assert again.canonical == first.canonical
+      assert again.content_hash == first.content_hash
+      assert again.operations == first.operations
+      assert again.components == first.components
+    end
+
     test "hash changes when content changes" do
       a = decompose!(json(spec(%{})))
       b = decompose!(json(spec(%{"info" => %{"title" => "T", "version" => "2"}})))
@@ -183,24 +256,32 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
     end
 
     test "index_bytes is the encoded size of the slim index entries" do
+      # Measured through `index_entry/1` on purpose: that function is the
+      # single source of the entry shape, so what the registry splices and
+      # what was measured here cannot drift apart.
       decomposed = decompose!(Fixtures.clean_3_1())
 
       expected =
         decomposed.operations
-        |> Enum.map(
-          &%{
-            "id" => &1.id,
-            "method" => &1.method,
-            "path" => &1.path,
-            "summary" => &1.summary,
-            "tags" => &1.tags,
-            "params" => &1.param_index
-          }
-        )
+        |> Enum.map(&Ingest.index_entry/1)
         |> Jason.encode!()
         |> byte_size()
 
       assert decomposed.projection.index_bytes == expected
+    end
+
+    test "index_entry carries exactly the slim-index fields" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+      operation = hd(decomposed.operations)
+
+      assert Ingest.index_entry(operation) == %{
+               "id" => operation.id,
+               "method" => operation.method,
+               "path" => operation.path,
+               "summary" => operation.summary,
+               "tags" => operation.tags,
+               "params" => operation.param_index
+             }
     end
 
     test "security schemes have their Reference Objects resolved" do
@@ -236,6 +317,26 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
         )
 
       assert decomposed.projection.security_schemes == %{"a" => %{"$unresolved" => "#/nope/nope"}}
+    end
+
+    test "a self-referential security scheme is marked $unresolved, not $circular" do
+      # The documented divergence from `Deref` (see `resolved_security_schemes`):
+      # this walk bounds hops instead of tracking a visited set, so a cycle
+      # exhausts the hops and lands on `$unresolved`.
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{
+                "securitySchemes" => %{"a" => %{"$ref" => "#/components/securitySchemes/a"}}
+              }
+            })
+          )
+        )
+
+      assert decomposed.projection.security_schemes == %{
+               "a" => %{"$unresolved" => "#/components/securitySchemes/a"}
+             }
     end
 
     test "tags keeps only string tags, sorted and deduped" do
@@ -653,6 +754,51 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
         )
 
       assert {:error, {:node_too_large, "#/components/schemas/Big~1Name"}} = Ingest.decompose(raw)
+    end
+
+    test "fields the row does not carry are dropped before measuring" do
+      # The cap measures the *stored row*, not the source node (see the
+      # relational spec-store design doc): an operation's `x-` extensions and
+      # `callbacks` never reach a column, so a document can carry megabytes
+      # of them and still be storable. A component, which is stored whole,
+      # gets no such reprieve.
+      accepted =
+        json(
+          spec(%{
+            "paths" => %{
+              "/things" => %{
+                "get" => %{
+                  "operationId" => "getThings",
+                  "x-huge" => @big,
+                  "callbacks" => %{
+                    "onEvent" => %{
+                      "{$request.body#/url}" => %{
+                        "post" => %{"description" => @big, "responses" => %{}}
+                      }
+                    }
+                  },
+                  "responses" => %{}
+                }
+              }
+            }
+          })
+        )
+
+      decomposed = decompose!(accepted)
+
+      assert [operation] = decomposed.operations
+      assert operation.id == "getThings"
+      # Dropped from the row, not from the evidence.
+      assert byte_size(decomposed.canonical) > 2 * byte_size(@big)
+
+      rejected =
+        json(
+          spec(%{
+            "components" => %{"schemas" => %{"Big" => %{"description" => @big}}}
+          })
+        )
+
+      assert {:error, {:node_too_large, "#/components/schemas/Big"}} = Ingest.decompose(rejected)
     end
 
     test "a large document made of small nodes is accepted" do

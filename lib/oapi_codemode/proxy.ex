@@ -211,7 +211,7 @@ defmodule OapiCodemode.Proxy do
   # responses are `describe`'s business). One operation's schemas, not a
   # dereferenced document.
   defp match_index(entry, method, path) do
-    case Matcher.match(entry.meta.summaries, method, path) do
+    case Matcher.match(entry.cache.summaries, method, path) do
       {:ok, summary, params} ->
         {:ok, summary, params}
 
@@ -357,7 +357,7 @@ defmodule OapiCodemode.Proxy do
         scheme
 
       name_or_nil ->
-        schemes = entry.meta.security_schemes
+        schemes = entry.cache.security_schemes
 
         name =
           name_or_nil ||

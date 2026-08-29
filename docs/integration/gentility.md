@@ -1,5 +1,23 @@
 # Integrating oapi_codemode into gentility
 
+> **Superseded in 0.5.0 — read this note before following any step below.**
+> This guide was written against 0.4.0, whose ingest dereferenced a whole
+> document into an `%OapiCodemode.Artifact{}` that the host cached and handed
+> to `register/4`. That type is gone. 0.5.0 binds a *store*:
+> `OapiCodemode.Ingest.decompose/1` takes a document apart into rows,
+> `OapiCodemode.SpecStore.put/2` stores them and returns a
+> `ref = {spec_id, decomposer_version}`, and registration is
+> `OapiCodemode.register(registry, name, {store, ref}, config_opts)` — a
+> binding, so the registry holds no spec bytes and each request resolves only
+> the operation it is about to send. The host-side ETS cache of artifacts
+> described below is replaced by the store itself: `put/2` is idempotent on
+> content hash, so re-registering an unchanged spec costs a `:ets.member`.
+> `ingest_and_register/4` is unchanged from the outside and remains the
+> one-call path for a small spec. Everything about scoping, credentials,
+> tool naming and deployment still holds. Full detail: `CHANGELOG.md` and
+> `OapiCodemode.SpecStore`. This file gets a full rewrite; until then treat
+> every `%Artifact{}` below as `{store, ref}`.
+
 Guide for a session working in the gentility repo (locally
 `~/Desktop/elixir/root`, app `:gentility` — not the gentility-* directories).
 It assumes gentility context but zero oapi_codemode context. Read the
@@ -53,11 +71,13 @@ and ReqLLM tool name once suffixed) — no normalization, no collision
 mapping; non-conforming slugs are skipped with a logged warning, and new
 openapi adapter slugs get a changeset validation to prevent them arising.
 
-Cache `%Artifact{}`s (from `OapiCodemode.ingest/1`, which is pure) in ETS
-keyed by `{adapter_config_id, updated_at}` so repeated loop starts don't
-re-parse large specs, and register the cached artifact via the facade
-`OapiCodemode.register/4` (skips re-parsing; `ingest_and_register/4` remains
-the one-shot convenience path for callers without a cache).
+Put each spec into one long-lived `OapiCodemode.SpecStore` (a supervised
+`SpecStore.ETS` table, or gentility's own Postgres-backed implementation) and
+keep the `{adapter_config_id, updated_at} → ref` mapping so repeated loop
+starts don't re-decompose large specs. Register with
+`OapiCodemode.register(reg, slug, {store, ref}, config_opts)`;
+`ingest_and_register/4` remains the one-shot path for callers with no store
+of their own (it puts into a private ETS store the registry owns).
 
 If a session disagrees with this scoping after seeing current code, that's a
 legitimate call to relitigate with James — but write the reasoning into
@@ -67,14 +87,14 @@ FEEDBACK.md either way.
 
 ### 1. Deps + per-loop registry infrastructure
 
-Add `{:oapi_codemode, "~> 0.4.0"}` and `{:ex_safejs, "~> 0.3.1"}` — the
+Add `{:oapi_codemode, "~> 0.5.0"}` and `{:ex_safejs, "~> 0.3.1"}` — the
 latter is the optional engine dep for `Executor.SafeJS`, the recommended
 executor (step 4). At `LoopServer` start (in `handle_continue`, not `init`):
 collect the looper's bound integrations whose resource is an openapi adapter
 config. For each eligible one, start an unnamed single-spec
-`OapiCodemode.Registry` linked to the LoopServer, and register its cached
-`%Artifact{}` (via the ETS cache + `OapiCodemode.register/4` described
-above) under the integration's slug. Keep the `slug → org_integration_id`
+`OapiCodemode.Registry` linked to the LoopServer, and register its
+`{store, ref}` binding (via `OapiCodemode.register/4` as described above)
+under the integration's slug. Keep the `slug → org_integration_id`
 mapping in loop state so the resolver can find the integration row from the
 api name.
 
@@ -138,7 +158,7 @@ OapiCodemode.tools(registry: reg, executor: OapiCodemode.Executor.SafeJS,
 
 **once per integration, once per loop start**, hold the emitted defs
 (closures included) in loop state for the loop's lifetime, and add a router
-branch dispatching to them. Emission copies spec artifacts out of ETS —
+branch dispatching to them. Emission reads the registry —
 per-loop-start is the right frequency, per-call is not. Tool handler
 contract maps directly onto gentility's
 `execute(args, context) :: {:ok,_} | {:error,_}` — pass

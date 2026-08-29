@@ -41,18 +41,18 @@ defmodule OapiCodemode.Registry do
     @moduledoc """
     One registration as the proxy and the tool layer read it: where the
     spec lives (`store` and the projection `ref`), the host's `config`, and
-    `meta` — the registration-time cache described in
+    `cache` — the registration-time cache described in
     `OapiCodemode.Registry`.
     """
 
-    @enforce_keys [:store, :ref, :config, :meta]
-    defstruct [:store, :ref, :config, :meta]
+    @enforce_keys [:store, :ref, :config, :cache]
+    defstruct [:store, :ref, :config, :cache]
 
     @type t :: %__MODULE__{
             store: SpecStore.store(),
             ref: SpecStore.ref(),
             config: ApiConfig.t(),
-            meta: map()
+            cache: map()
           }
   end
 
@@ -222,7 +222,7 @@ defmodule OapiCodemode.Registry do
   end
 
   defp entry({_name, {store, ref}, config, cache}),
-    do: %Entry{store: store, ref: ref, config: config, meta: cache}
+    do: %Entry{store: store, ref: ref, config: config, cache: cache}
 
   @doc """
   Projected read for the per-call hot paths (I3): each API's slim search

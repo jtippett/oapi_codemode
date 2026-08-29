@@ -182,8 +182,8 @@ defmodule OapiCodemode.Tools.Descriptions do
   end
 
   defp api_line({name, entry}) do
-    title = entry.meta.title || name
-    "- specs.#{name} — #{title}. Tags: #{tags(entry.meta.tags)}"
+    title = entry.cache.title || name
+    "- specs.#{name} — #{title}. Tags: #{tags(entry.cache.tags)}"
   end
 
   defp tags(tags) when length(tags) > @max_tags do

@@ -18,9 +18,10 @@ defmodule OapiCodemode.Operation do
   `OapiCodemode.Resolve` has resolved the node. `nil` means the operation
   declares no body, or wrote one too malformed to be an object at all.
 
-  (The legacy `OapiCodemode.Ingest.ingest/1` path, whose document is
-  dereferenced before extraction, fills this field with
-  `extract_body/1`'s output instead — the same shape a read produces. See
+  (The parity oracle the test suite runs against — a whole document
+  dereferenced up front, see `OapiCodemode.Ingest.Deref` — fills this field
+  with `extract_body/1`'s output instead, which is the same shape a read
+  produces. That is the point of it. See
   `OapiCodemode.Ingest.Normalize.operations/2`.)
 
   The remaining fields are the document's own, scalar-coerced by

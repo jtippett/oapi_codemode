@@ -86,9 +86,9 @@ defmodule OapiCodemode.RegistryTest do
     assert entry.store == store
     assert entry.ref == ref
     # Read from meta/2 once, at registration.
-    assert entry.meta.title == "Petstore"
-    assert entry.meta.tags == ["pets"]
-    assert entry.meta.security_schemes["bearerAuth"]["type"] == "http"
+    assert entry.cache.title == "Petstore"
+    assert entry.cache.tags == ["pets"]
+    assert entry.cache.security_schemes["bearerAuth"]["type"] == "http"
     # base_url falls back to the document's default server
     assert entry.config.base_url == "https://petstore.example.com/v1"
   end
@@ -101,9 +101,9 @@ defmodule OapiCodemode.RegistryTest do
     {:ok, entry} = Registry.lookup(reg, "petstore")
     {:ok, index} = SpecStore.index(store, ref)
 
-    assert entry.meta.summaries == index
+    assert entry.cache.summaries == index
 
-    assert Jason.decode!(entry.meta.index_json) ==
+    assert Jason.decode!(entry.cache.index_json) ==
              Enum.map(index, &OperationSummary.index_entry/1)
   end
 
@@ -123,7 +123,7 @@ defmodule OapiCodemode.RegistryTest do
   test "lists registered APIs", %{reg: reg, spec: spec} do
     :ok = Registry.register(reg, "petstore", spec, %ApiConfig{})
     assert [{"petstore", entry}] = Registry.list(reg)
-    assert entry.meta.title == "Petstore"
+    assert entry.cache.title == "Petstore"
   end
 
   test "lookup of unknown API errors", %{reg: reg} do

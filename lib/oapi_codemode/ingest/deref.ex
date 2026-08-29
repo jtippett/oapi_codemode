@@ -1,9 +1,18 @@
 defmodule OapiCodemode.Ingest.Deref do
   @moduledoc """
-  Resolves all same-document $refs inline so sandbox code never chases references.
+  Resolves all same-document $refs inline, in one pass over a whole document.
+
+  **The parity oracle — tests only.** Nothing on the request path calls this
+  any more: `OapiCodemode.Ingest.decompose/1` stores refs intact and
+  `OapiCodemode.Resolve` follows only the ones the operation being read
+  needs. What this module is still for is being the *other* implementation
+  the resolve suite checks against, so a change to lazy resolution has to
+  answer for any difference from the whole-document expansion 0.4.0 shipped
+  (`test/oapi_codemode/resolve_parity_test.exs`, which also documents the two
+  licensed divergences). Do not reach for it in library code.
 
   Circular refs become `%{"$circular" => name}`; external or dangling refs
-  become `%{"$unresolved" => ref}`. Sandbox code can detect both markers.
+  become `%{"$unresolved" => ref}` — the markers `Resolve` still emits.
 
   A ref's expansion is memoized by pointer, but only cached when it completed
   without producing a `$circular` marker anywhere inside it — a cycle-hitting

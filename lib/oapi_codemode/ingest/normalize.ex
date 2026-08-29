@@ -4,9 +4,11 @@ defmodule OapiCodemode.Ingest.Normalize do
   where operationId is missing (the oaskit `cards_freeze_ALTIJVI` lesson:
   never trust upstream ids to exist or be usable).
 
-  Works on a dereferenced document (the legacy `Ingest.ingest/1` path) and
-  on a document whose payload `$ref`s are still intact (`decompose/1`).
-  For the latter, parameters are **identity-resolved**: a parameter
+  Works on a document whose payload `$ref`s are still intact
+  (`Ingest.decompose/1`, the one production caller) and on a
+  whole-document-dereferenced one, which is now only the parity oracle the
+  test suite runs `OapiCodemode.Resolve` against (see
+  `OapiCodemode.Ingest.Deref`). Parameters are **identity-resolved**: a parameter
   Reference Object is followed only far enough to learn `{name, in,
   required}` — recorded in `param_index` and used for the OpenAPI
   path/operation merge — while `parameters` keeps the `$ref`. Nothing
@@ -45,9 +47,10 @@ defmodule OapiCodemode.Ingest.Normalize do
 
   `:request_body` says what becomes of an operation's `requestBody`:
 
-    * `:extract` (the default) — put it through `extract_body/1` here. The
-      legacy `Ingest.ingest/1` path, whose document is already dereferenced,
-      so the media type chosen now is the one a later read would choose.
+    * `:extract` (the default) — put it through `extract_body/1` here. Used
+      only by the parity oracle (tests), whose document is already
+      dereferenced, so the media type chosen now is the one a later read
+      would choose.
     * `:verbatim` — keep the node exactly as the document wrote it. The
       `Ingest.decompose/1` path, whose refs are still intact: a Reference
       Object has no `content` to choose a media type from, so choosing here

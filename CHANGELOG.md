@@ -52,6 +52,16 @@
   It is now `Ingest.decompose/1`. `ingest_and_register/4` is unchanged from the
   outside: it decomposes and `put`s into a library-private ETS store owned by
   the registry process, then registers the resulting binding.
+- **Breaking: the executor callback contract is named host callbacks.**
+  `env.callbacks` is a map of name to an **arity-1** function over the
+  JSON-decoded argument list (`fn [api_name, opts] -> ... end`, was
+  `fn api_name, opts -> ... end`), and an executor exposes each one to the
+  guest as `host.<name>(...args)` — `:request` for execute runs, `:describe`
+  for search runs. The `apis.<name>.request(opts)` sugar the model is taught
+  is unchanged; it now forwards through `host.request`. A custom executor
+  must build the `host` object and switch its callback invocation to the
+  list form; a host testing with `Executor.Mock` calls
+  `env.callbacks.request.([name, opts])`.
 - **Breaking: `search_apis`'s `specs.<api>` global is the slim operation
   index** — an array of `{id, method, path, summary, tags, params}` — not the
   dereferenced document. Sandbox code that walked `specs.<api>.paths` must

@@ -1,7 +1,7 @@
 // Line-delimited JSON protocol over stdin/stdout.
-// In:  {"type":"start","code":"...","globals":{...}}
+// In:  {"type":"start","code":"...","globals":{...},"apiNames":[...],"callbacks":[...]}
 //      {"type":"callback_result","id":"...","ok":...} | {"type":"callback_result","id":"...","error":"..."}
-// Out: {"type":"callback","id":"...","name":"request","args":[...]}
+// Out: {"type":"callback","id":"...","name":"<callback name>","args":[...]}
 //      {"type":"done","ok":{"value":...,"logs":[...]}} | {"type":"done","error":"..."}
 //
 // No imports from jsr/npm/https: this process runs with no --allow-net, and
@@ -45,13 +45,33 @@ console.log = (...args: unknown[]) => {
 console.error = console.log;
 console.warn = console.log;
 
-function installGlobals(globals: Record<string, unknown>, apiNames: string[]) {
+// `host` and `apis` go on globalThis, not into a module-scope const: the
+// sandboxed code is imported as its own module (see runCode) and so shares
+// nothing lexical with this file.
+function installGlobals(
+  globals: Record<string, unknown>,
+  apiNames: string[],
+  callbackNames: string[],
+) {
   for (const [k, v] of Object.entries(globals)) {
     (globalThis as Record<string, unknown>)[k] = v;
   }
+  const host: Record<string, unknown> = {};
+  for (const name of callbackNames) {
+    host[name] = (...args: unknown[]) => rpc(name, args);
+  }
+  (globalThis as Record<string, unknown>)["host"] = host;
+  // A run with no `request` callback (a search run) still gets `apis` if it
+  // was given api names: calling it must say what is missing.
+  const canRequest = callbackNames.includes("request");
   const apis: Record<string, unknown> = {};
   for (const name of apiNames) {
-    apis[name] = { request: (opts: unknown) => rpc("request", [name, opts]) };
+    apis[name] = {
+      request: (opts: unknown) => {
+        if (!canRequest) throw new Error("request is not available for this run");
+        return rpc("request", [name, opts]);
+      },
+    };
   }
   (globalThis as Record<string, unknown>)["apis"] = apis;
 }
@@ -130,7 +150,7 @@ for await (const line of lines) {
 
   if (msg.type === "start" && !started) {
     started = true;
-    installGlobals(msg.globals ?? {}, msg.apiNames ?? []);
+    installGlobals(msg.globals ?? {}, msg.apiNames ?? [], msg.callbacks ?? []);
     lockStdout();
     // Run without awaiting the message loop: callbacks resolve as
     // callback_result lines arrive, so Promise.all works.

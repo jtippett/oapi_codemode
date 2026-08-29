@@ -79,7 +79,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   end
 
   test "request callback round-trips through the apis shim (synchronous)" do
-    callback = fn "petstore", %{"path" => "/pets"} ->
+    callback = fn ["petstore", %{"path" => "/pets"}] ->
       %{"status" => 200, "body" => %{"n" => 1}}
     end
 
@@ -94,7 +94,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   end
 
   test "makes several api calls in one run" do
-    callback = fn "a", %{"path" => path} -> %{"path" => path} end
+    callback = fn ["a", %{"path" => path}] -> %{"path" => path} end
 
     code = """
     () => {
@@ -115,7 +115,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   # C1 sibling: the real exception text is host-log-only — dogfooding
   # caught a live infra exception landing verbatim in the model's envelope.
   test "a raising callback aborts the run with a redacted error, detail in logs" do
-    callback = fn _, _ -> raise "secret-internal-detail-xyz" end
+    callback = fn [_, _] -> raise "secret-internal-detail-xyz" end
 
     code = "() => apis.a.request({ path: '/x' })"
 
@@ -155,6 +155,38 @@ defmodule OapiCodemode.Executor.SafeJSTest do
              "replaced" => "REX-1, fido-2, REX-3",
              "lookahead" => true
            }
+  end
+
+  test "every named callback is on host, and only those the run supplied" do
+    describe = fn ["petstore", ids] -> %{"asked" => ids} end
+
+    code = """
+    async () => ({
+      described: await host.describe("petstore", ["createPet", "listPets"]),
+      names: Object.keys(host),
+      request: typeof host.request
+    })
+    """
+
+    assert {:ok, %{value: value}} =
+             SafeJS.run(code, %{globals: %{}, callbacks: %{describe: describe}}, timeout: 10_000)
+
+    assert value == %{
+             "described" => %{"asked" => ["createPet", "listPets"]},
+             "names" => ["describe"],
+             "request" => "undefined"
+           }
+  end
+
+  test "host callbacks receive their arguments as one list" do
+    callback = fn args -> %{"args" => args} end
+
+    assert {:ok, %{value: %{"args" => ["one", 2, %{"three" => true}]}}} =
+             SafeJS.run(
+               ~s|async () => await host.describe("one", 2, { three: true })|,
+               %{globals: %{}, callbacks: %{describe: callback}},
+               timeout: 10_000
+             )
   end
 
   test "calling apis with no :request callback is an error, not a crash" do
@@ -247,7 +279,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   end
 
   test "await apis.x.request" do
-    callback = fn "petstore", %{"path" => "/pets"} ->
+    callback = fn ["petstore", %{"path" => "/pets"}] ->
       %{"status" => 200, "body" => %{"n" => 7}}
     end
 
@@ -263,7 +295,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   end
 
   test "Promise.all over requests completes (serially)" do
-    callback = fn "a", %{"path" => path} -> %{"path" => path} end
+    callback = fn ["a", %{"path" => path}] -> %{"path" => path} end
 
     code = """
     async () => {
@@ -319,7 +351,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   test ":wall_clock_ms ends a run that loops over cheap host callbacks" do
     code = "() => { while (true) { apis.a.request({}); } }"
 
-    request = fn _name, _opts ->
+    request = fn [_name, _opts] ->
       Process.sleep(30)
       %{"ok" => true}
     end
@@ -358,7 +390,7 @@ defmodule OapiCodemode.Executor.SafeJSTest do
   test "a wall-clock kill leaks nothing into a trap_exit caller" do
     Process.flag(:trap_exit, true)
 
-    request = fn _name, _opts ->
+    request = fn [_name, _opts] ->
       Process.sleep(50)
       %{}
     end

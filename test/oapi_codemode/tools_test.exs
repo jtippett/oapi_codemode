@@ -103,11 +103,14 @@ defmodule OapiCodemode.ToolsTest do
     Mock.set_response(fn _code, env ->
       # simulate sandbox code calling apis.petstore.request(...)
       result =
-        env.callbacks.request.("petstore", %{
-          "method" => "GET",
-          "path" => "/pets",
-          "query" => %{"limit" => 1}
-        })
+        env.callbacks.request.([
+          "petstore",
+          %{
+            "method" => "GET",
+            "path" => "/pets",
+            "query" => %{"limit" => 1}
+          }
+        ])
 
       {:ok, %{value: result, logs: []}}
     end)
@@ -132,11 +135,14 @@ defmodule OapiCodemode.ToolsTest do
     Req.Test.stub(ToolStub2, fn conn -> Req.Test.json(conn, %{"pets" => []}) end)
 
     Mock.set_response(fn _code, env ->
-      env.callbacks.request.("petstore", %{
-        "method" => "GET",
-        "path" => "/pets",
-        "query" => %{"limit" => 1}
-      })
+      env.callbacks.request.([
+        "petstore",
+        %{
+          "method" => "GET",
+          "path" => "/pets",
+          "query" => %{"limit" => 1}
+        }
+      ])
 
       {:ok, %{value: "done", logs: ["log line"]}}
     end)
@@ -161,11 +167,14 @@ defmodule OapiCodemode.ToolsTest do
     end)
 
     Mock.set_response(fn _code, env ->
-      env.callbacks.request.("petstore", %{
-        "method" => "GET",
-        "path" => "/pets",
-        "query" => %{"limit" => 1}
-      })
+      env.callbacks.request.([
+        "petstore",
+        %{
+          "method" => "GET",
+          "path" => "/pets",
+          "query" => %{"limit" => 1}
+        }
+      ])
 
       # The model's code returns a cheerful summary; the annotation must be
       # in the host-written call log regardless.
@@ -245,11 +254,14 @@ defmodule OapiCodemode.ToolsTest do
       {:links, before} = Process.info(self(), :links)
 
       Mock.set_response(fn _code, env ->
-        env.callbacks.request.("petstore", %{
-          "method" => "GET",
-          "path" => "/pets",
-          "query" => %{"limit" => 1}
-        })
+        env.callbacks.request.([
+          "petstore",
+          %{
+            "method" => "GET",
+            "path" => "/pets",
+            "query" => %{"limit" => 1}
+          }
+        ])
 
         {:error, "ReferenceError"}
       end)
@@ -286,11 +298,14 @@ defmodule OapiCodemode.ToolsTest do
         {pid, mref} =
           spawn_monitor(fn ->
             payload =
-              env.callbacks.request.("petstore", %{
-                "method" => "GET",
-                "path" => "/pets",
-                "query" => %{"limit" => 1}
-              })
+              env.callbacks.request.([
+                "petstore",
+                %{
+                  "method" => "GET",
+                  "path" => "/pets",
+                  "query" => %{"limit" => 1}
+                }
+              ])
 
             send(caller, {:payload, payload})
           end)
@@ -375,7 +390,7 @@ defmodule OapiCodemode.ToolsTest do
     # callback (and therefore the whole run).
     test "request() with a non-object argument returns a usable error", %{opts: opts} do
       Mock.set_response(fn _code, env ->
-        {:ok, %{value: env.callbacks.request.("petstore", "GET /pets"), logs: []}}
+        {:ok, %{value: env.callbacks.request.(["petstore", "GET /pets"]), logs: []}}
       end)
 
       execute = Tools.definitions(opts) |> Enum.find(&(&1.name == "execute_api_code"))
@@ -391,7 +406,7 @@ defmodule OapiCodemode.ToolsTest do
       Mock.set_response(fn _code, env ->
         {:ok,
          %{
-           value: env.callbacks.request.("petsore", %{"method" => "GET", "path" => "/pets"}),
+           value: env.callbacks.request.(["petsore", %{"method" => "GET", "path" => "/pets"}]),
            logs: []
          }}
       end)
@@ -426,11 +441,14 @@ defmodule OapiCodemode.ToolsTest do
     test "a policy denial is recorded in the calls metadata as an error", %{opts: opts} do
       Mock.set_response(fn _code, env ->
         result =
-          env.callbacks.request.("petstore", %{
-            "method" => "POST",
-            "path" => "/pets",
-            "body" => %{"name" => "R", "species" => "dog"}
-          })
+          env.callbacks.request.([
+            "petstore",
+            %{
+              "method" => "POST",
+              "path" => "/pets",
+              "body" => %{"name" => "R", "species" => "dog"}
+            }
+          ])
 
         {:ok, %{value: result, logs: []}}
       end)
@@ -457,8 +475,8 @@ defmodule OapiCodemode.ToolsTest do
         {:ok,
          %{
            value: [
-             env.callbacks.request.("petstore", req),
-             env.callbacks.request.("other", req)
+             env.callbacks.request.(["petstore", req]),
+             env.callbacks.request.(["other", req])
            ],
            logs: []
          }}
@@ -655,7 +673,7 @@ defmodule OapiCodemode.ToolsTest do
     test "a request to a disallowed API is blocked at dispatch, naming the permitted set",
          %{opts: opts} do
       Mock.set_response(fn _code, env ->
-        result = env.callbacks.request.("other", %{"method" => "GET", "path" => "/pets"})
+        result = env.callbacks.request.(["other", %{"method" => "GET", "path" => "/pets"}])
         {:ok, %{value: result, logs: []}}
       end)
 
@@ -741,11 +759,14 @@ defmodule OapiCodemode.ToolsTest do
       Mock.set_response(fn _code, env ->
         results =
           for _ <- 1..5 do
-            env.callbacks.request.("petstore", %{
-              "method" => "GET",
-              "path" => "/pets",
-              "query" => %{"limit" => 1}
-            })
+            env.callbacks.request.([
+              "petstore",
+              %{
+                "method" => "GET",
+                "path" => "/pets",
+                "query" => %{"limit" => 1}
+              }
+            ])
           end
 
         {:ok, %{value: results, logs: []}}
@@ -776,11 +797,14 @@ defmodule OapiCodemode.ToolsTest do
       Mock.set_response(fn _code, env ->
         results =
           for _ <- 1..3 do
-            env.callbacks.request.("petstore", %{
-              "method" => "GET",
-              "path" => "/pets",
-              "query" => %{"limit" => 1}
-            })
+            env.callbacks.request.([
+              "petstore",
+              %{
+                "method" => "GET",
+                "path" => "/pets",
+                "query" => %{"limit" => 1}
+              }
+            ])
           end
 
         {:ok, %{value: results, logs: []}}
@@ -835,7 +859,7 @@ defmodule OapiCodemode.ToolsTest do
 
     defp run_execute(opts, code_opts, host_ctx) do
       Mock.set_response(fn _code, env ->
-        {:ok, %{value: env.callbacks.request.(code_opts.api, code_opts.req), logs: []}}
+        {:ok, %{value: env.callbacks.request.([code_opts.api, code_opts.req]), logs: []}}
       end)
 
       execute = Tools.definitions(opts) |> Enum.find(&(&1.name == "execute_api_code"))
@@ -993,11 +1017,14 @@ defmodule OapiCodemode.ToolsTest do
         caller = self()
 
         spawn_monitor(fn ->
-          env.callbacks.request.("idem", %{
-            "method" => "POST",
-            "path" => "/pets",
-            "body" => %{"name" => "R", "species" => "dog"}
-          })
+          env.callbacks.request.([
+            "idem",
+            %{
+              "method" => "POST",
+              "path" => "/pets",
+              "body" => %{"name" => "R", "species" => "dog"}
+            }
+          ])
         end)
 
         assert caller == handler_pid

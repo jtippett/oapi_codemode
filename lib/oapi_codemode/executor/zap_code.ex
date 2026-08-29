@@ -14,13 +14,13 @@ defmodule OapiCodemode.Executor.ZapCode do
   SafeJS.
 
   The engine has no host bindings at all (no filesystem/network/env), so
-  the `:request` callback is the sandbox's only door out, same as every
-  other executor.
-  Guest code suspends at each `apis.<name>.request(...)` call
-  (zapcode's start/resume model), the callback runs in Elixir, and the run
-  resumes with its return value. The `apis` object itself is built by a JS
-  preamble prepended to the code — one entry per `globals["apiNames"]` name,
-  each forwarding to the single registered external function.
+  the named callbacks are the sandbox's only door out, same as every other
+  executor. Guest code suspends at each host call (zapcode's start/resume
+  model), the callback runs in Elixir, and the run resumes with its return
+  value. The `host` and `apis` objects are built by a JS preamble prepended
+  to the code — one `host` entry per named callback, one `apis` entry per
+  `globals["apiNames"]` name — each forwarding to an external function
+  registered under the callback's name.
 
   Requires zapcode >= engine commit eaa546a: earlier revisions clobber the
   `apis` base variable on the second namespaced call and cannot snapshot
@@ -42,6 +42,10 @@ defmodule OapiCodemode.Executor.ZapCode do
       after a resume, and its error tuple carries no stdout — so
       `console.log` output after the first API call, or in a failing
       segment, is dropped. Output before the first suspension is captured.
+    * **`host.<name>` forwarders take exactly two arguments** — the arity
+      both library callbacks use — because rest-parameter support in the
+      subset is unverified. A future callback with a different arity needs
+      the preamble widened here; the other executors spread.
     * **No regex.** Regex literals are rejected at parse time; guest code
       must filter with `.includes()`/`.startsWith()`/`.endsWith()`. (This
       is true here and only here — SafeJS runs regex fine, and the emitted
@@ -79,45 +83,75 @@ defmodule OapiCodemode.Executor.ZapCode do
       |> Map.put_new(:max_duration_secs, timeout / 1000)
 
     api_names = env.globals |> Map.get("apiNames", []) |> Enum.map(&to_string/1)
+    hosts = Map.new(env.callbacks, fn {name, fun} -> {external_fn(name), fun} end)
 
     full_code =
-      preamble(api_names) <> "\nconst __oapi_main = " <> code <> "\n;await __oapi_main();"
+      preamble(api_names, env.callbacks) <>
+        "\nconst __oapi_main = " <> code <> "\n;await __oapi_main();"
 
     full_code
-    |> ExZapcode.start(inputs: env.globals, functions: ["__oapi_request"], limits: limits)
-    |> loop(env.callbacks, "", deadline, timeout)
+    |> ExZapcode.start(inputs: env.globals, functions: Map.keys(hosts), limits: limits)
+    |> loop(hosts, "", deadline, timeout)
   rescue
     e -> {:error, {:raised, Exception.message(e)}}
   end
+
+  defp external_fn(name), do: "__oapi_" <> to_string(name)
 
   # Every entry closes over its own name, so the callback always learns
   # which API the guest addressed. Names are embedded via JSON encoding —
   # they come from host registration, but a quoted key means an exotic
   # name can't break out of the preamble.
-  defp preamble([]), do: "const apis = {};"
-
-  defp preamble(api_names) do
-    entries =
-      Enum.map_join(api_names, ",\n", fn name ->
-        key = Jason.encode!(name)
-        "  #{key}: { request: async (o) => await __oapi_request(#{key}, o) }"
-      end)
-
-    "const apis = {\n" <> entries <> "\n};"
+  #
+  # The `host` forwarders take exactly two arguments — the arity both
+  # library callbacks use — rather than rest parameters, whose support in
+  # zapcode's TypeScript subset is unverified (see the divergences above).
+  defp preamble(api_names, callbacks) do
+    host_literal(Map.keys(callbacks)) <> "\n" <> apis_literal(api_names, callbacks)
   end
 
-  defp loop(progress, callbacks, acc, deadline, timeout) do
+  defp host_literal(names) do
+    literal("host", names, fn name ->
+      "  #{Jason.encode!(to_string(name))}: async (a, b) => await #{external_fn(name)}(a, b)"
+    end)
+  end
+
+  defp apis_literal(api_names, callbacks) do
+    available? = Map.has_key?(callbacks, :request)
+
+    literal("apis", api_names, fn name ->
+      key = Jason.encode!(name)
+      "  #{key}: { request: #{request_thunk(available?, key)} }"
+    end)
+  end
+
+  defp request_thunk(true, key),
+    do: "async (o) => await #{external_fn(:request)}(#{key}, o)"
+
+  # A run with no `:request` callback (a search run) still gets `apis` if it
+  # was given api names: calling it must say what is missing. Throws a string,
+  # not an `Error` — the subset has no `Error` constructor (the other
+  # executors throw a real one).
+  defp request_thunk(false, _key),
+    do: ~s|() => { throw "request is not available for this run"; }|
+
+  defp literal(binding, [], _entry), do: "const #{binding} = {};"
+
+  defp literal(binding, names, entry),
+    do: "const #{binding} = {\n" <> Enum.map_join(names, ",\n", entry) <> "\n};"
+
+  defp loop(progress, hosts, acc, deadline, timeout) do
     case progress do
       {:complete, value, out} ->
         {:ok, %{value: value, logs: to_logs(acc <> out)}}
 
-      {:function_call, "__oapi_request", args, snapshot, out} ->
+      {:function_call, fn_name, args, snapshot, out} ->
         acc = acc <> out
         remaining = deadline - System.monotonic_time(:millisecond)
 
         with true <- remaining > 0 || :deadline,
-             {:ok, value} <- dispatch(args, callbacks, remaining) do
-          snapshot |> ExZapcode.resume(value) |> loop(callbacks, acc, deadline, timeout)
+             {:ok, value} <- dispatch(fn_name, args, hosts, remaining) do
+          snapshot |> ExZapcode.resume(value) |> loop(hosts, acc, deadline, timeout)
         else
           :deadline -> {:error, {:timeout, timeout}}
           :callback_timeout -> {:error, {:timeout, timeout}}
@@ -142,11 +176,11 @@ defmodule OapiCodemode.Executor.ZapCode do
   # before returning a timeout) and so no exit signal reaches a trap_exit
   # caller. Selective receives + demonitor flush + a final drain mean
   # nothing the worker ever sends outlives this call.
-  defp dispatch(args, callbacks, remaining) do
+  defp dispatch(fn_name, args, hosts, remaining) do
     parent = self()
     ref = make_ref()
 
-    {worker, mon} = spawn_monitor(fn -> send(parent, {ref, safe_call(args, callbacks)}) end)
+    {worker, mon} = spawn_monitor(fn -> send(parent, {ref, safe_call(fn_name, args, hosts)}) end)
 
     receive do
       {^ref, result} ->
@@ -154,7 +188,7 @@ defmodule OapiCodemode.Executor.ZapCode do
         result
 
       {:DOWN, ^mon, :process, ^worker, reason} ->
-        {:error, "request callback exited: #{inspect(reason)}"}
+        {:error, "host callback exited: #{inspect(reason)}"}
     after
       remaining ->
         Process.exit(worker, :kill)
@@ -164,18 +198,18 @@ defmodule OapiCodemode.Executor.ZapCode do
     end
   end
 
-  defp safe_call([api_name, req_opts], %{request: request}) do
-    # The round-trip pins the behaviour's JSON-native boundary: whatever the
-    # callback returns enters the sandbox exactly as JSON data would (atom
-    # keys become strings, non-JSON terms fail here as a structured error
-    # instead of surprising the guest).
-    {:ok, request.(api_name, req_opts) |> Jason.encode!() |> Jason.decode!()}
+  defp safe_call(fn_name, args, hosts) do
+    case Map.fetch(hosts, fn_name) do
+      # The round-trip pins the behaviour's JSON-native boundary: whatever
+      # the callback returns enters the sandbox exactly as JSON data would
+      # (atom keys become strings, non-JSON terms fail here as a structured
+      # error instead of surprising the guest).
+      {:ok, fun} -> {:ok, fun.(args) |> Jason.encode!() |> Jason.decode!()}
+      :error -> {:error, "#{fn_name} is not available for this run"}
+    end
   rescue
     e -> {:error, Exception.message(e) |> String.split("\n") |> hd()}
   end
-
-  defp safe_call(_args, _callbacks),
-    do: {:error, "request callback is not available for this run"}
 
   defp drain(ref) do
     receive do

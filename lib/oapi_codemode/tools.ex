@@ -258,7 +258,7 @@ defmodule OapiCodemode.Tools do
     meta_by_name = Map.new(metas)
 
     request_callback = fn
-      api_name, req_opts when is_map(req_opts) ->
+      [api_name, req_opts] when is_map(req_opts) ->
         # The key is resolved BEFORE the in_flight record below — an
         # in_flight entry must carry its key, or a killed run loses the one
         # thing that makes its retry safe. A malformed supply is an M4-style
@@ -317,7 +317,7 @@ defmodule OapiCodemode.Tools do
         end
 
       # M4: `apis.x.request("GET /pets")` — a shape mistake the model can fix.
-      _api_name, _req_opts ->
+      _args ->
         %{"error" => "request() expects an options object"}
     end
 

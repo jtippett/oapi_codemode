@@ -4,6 +4,13 @@ defmodule OapiCodemode.Executor.Mock do
   Exercises the plumbing (globals in, callbacks out, results back) without
   a JS runtime.
 
+  `set_response/1` takes `fn code, env -> {:ok, %{value: _, logs: _}} end`.
+  There is no JS, so there is no `host` object to build: a test calls the
+  named callbacks of `env.callbacks` directly, with the argument list the
+  guest would have passed —
+  `env.callbacks.request.(["petstore", %{"method" => "GET", "path" => "/pets"}])`,
+  `env.callbacks.describe.(["petstore", "createPet"])`.
+
   M7: this ships in `lib/`, not `test/support/`, on purpose — downstream
   hosts need it to test their own tool wiring without standing up a JS
   engine (hosts configure it as the executor for their whole test env).

@@ -66,7 +66,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   end
 
   test "request callback round-trips through the apis shim" do
-    callback = fn "petstore", %{"path" => "/pets"} ->
+    callback = fn ["petstore", %{"path" => "/pets"}] ->
       %{"status" => 200, "body" => %{"n" => 1}}
     end
 
@@ -81,11 +81,25 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
              )
   end
 
+  # The `host` object of `OapiCodemode.Executor`. Its forwarders are fixed at
+  # two arguments here (see the module's divergences), which is the arity the
+  # library's own callbacks use.
+  test "named callbacks are reachable on host" do
+    describe = fn ["petstore", ids] -> %{"asked" => ids} end
+
+    assert {:ok, %{value: %{"asked" => ["createPet"]}}} =
+             ZapCode.run(
+               ~s|async () => await host.describe("petstore", ["createPet"])|,
+               %{globals: %{}, callbacks: %{describe: describe}},
+               timeout: 10_000
+             )
+  end
+
   # Regression (zapcode receiver-provenance bug, fixed at engine eaa546a):
   # `apis.a.request(...)` used to overwrite `apis` with `apis.a` on return,
   # so the second api call of a run found `apis.a` undefined.
   test "two sequential api calls in one run" do
-    callback = fn "a", %{"path" => path} -> %{"path" => path} end
+    callback = fn ["a", %{"path" => path}] -> %{"path" => path} end
 
     code = ~s|async () => {
       const x = await apis.a.request({ path: "/one" });
@@ -107,7 +121,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   test "Promise.all over api calls works (serially — accepted P2.2 constraint)" do
     test_pid = self()
 
-    callback = fn "a", %{"path" => path} ->
+    callback = fn ["a", %{"path" => path}] ->
       send(test_pid, {:called, path})
       %{"path" => path}
     end
@@ -135,7 +149,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   # return VALUE, not a throwable — so a raising callback aborts the run as a
   # structured error instead of becoming a catchable JS exception.
   test "callback errors abort the run as a structured error" do
-    callback = fn _, _ -> raise "credential resolution failed" end
+    callback = fn [_, _] -> raise "credential resolution failed" end
 
     code = ~s|async () => { await apis.a.request({ path: "/x" }); return "no"; }|
 
@@ -180,7 +194,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   end
 
   test "callback traffic cannot outlive the timeout (deadline, not idle timer)" do
-    callback = fn "a", _req ->
+    callback = fn ["a", _req] ->
       Process.sleep(50)
       %{"status" => 200}
     end
@@ -207,7 +221,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   end
 
   test "a wedged callback is cancelled at the deadline" do
-    callback = fn "a", _req ->
+    callback = fn ["a", _req] ->
       Process.sleep(30_000)
       %{"status" => 200}
     end
@@ -267,7 +281,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   test "no stray messages leak into a trap_exit caller after run/3 returns" do
     Process.flag(:trap_exit, true)
 
-    callback = fn "a", _req -> %{"status" => 200} end
+    callback = fn ["a", _req] -> %{"status" => 200} end
     code = ~s|async () => await apis.a.request({ path: "/x" })|
 
     assert {:ok, %{value: %{"status" => 200}}} =
@@ -284,7 +298,7 @@ defmodule OapiCodemode.Executor.ZapCodeTest do
   test "no stray messages leak after a timeout cancels a wedged callback" do
     Process.flag(:trap_exit, true)
 
-    callback = fn "a", _req ->
+    callback = fn ["a", _req] ->
       Process.sleep(30_000)
       %{"status" => 200}
     end

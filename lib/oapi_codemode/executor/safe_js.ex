@@ -53,10 +53,10 @@ defmodule OapiCodemode.Executor.SafeJS do
   ex_safejs has no globals API, so `env.globals` is handed in through a host
   callback that returns the map (direct term→JS conversion — faster than
   embedding JSON) and `Object.assign`ed onto `globalThis` in a preamble. The
-  `apis` object required by `OapiCodemode.Executor` is built in the same
-  preamble as an object literal, one entry per `globals["apiNames"]` name,
-  each closing over its own JSON-encoded name; a `console.log` capture shim
-  goes in alongside it.
+  `host` and `apis` objects required by `OapiCodemode.Executor` are built in
+  the same preamble as object literals — one `host` entry per named callback,
+  one `apis` entry per `globals["apiNames"]` name, each closing over its own
+  JSON-encoded name; a `console.log` capture shim goes in alongside them.
 
   ## Isolation
 
@@ -91,7 +91,7 @@ defmodule OapiCodemode.Executor.SafeJS do
   require Logger
 
   @load_fn "__oapi_load_globals"
-  @request_fn "__oapi_request"
+  @host_prefix "__oapi_host_"
   @log_fn "__oapi_log"
   @logs_key {__MODULE__, :logs}
 
@@ -154,7 +154,10 @@ defmodule OapiCodemode.Executor.SafeJS do
     case ExSafejs.start(start_opts) do
       {:ok, rt} ->
         try do
-          full = preamble(env.globals) <> "\nconst __oapi_main = " <> code <> ";\n__oapi_main();"
+          full =
+            preamble(env.globals, env.callbacks) <>
+              "\nconst __oapi_main = " <> code <> ";\n__oapi_main();"
+
           rt |> ExSafejs.eval(full, callbacks(env)) |> to_result(timeout)
         after
           ExSafejs.stop(rt)
@@ -174,20 +177,20 @@ defmodule OapiCodemode.Executor.SafeJS do
       end
     }
 
-    case env.callbacks do
-      %{request: request} when is_function(request) ->
-        Map.put(base, @request_fn, fn [name, req_opts] -> {:ok, request.(name, req_opts)} end)
-
-      _ ->
-        base
-    end
+    # One native function per named host callback, each handed the raw
+    # argument list the guest called `host.<name>` with.
+    Enum.reduce(env.callbacks, base, fn {name, fun}, acc ->
+      Map.put(acc, host_fn(name), fn args -> {:ok, fun.(args)} end)
+    end)
   end
+
+  defp host_fn(name), do: @host_prefix <> to_string(name)
 
   # apiNames is the one build-instruction global (see OapiCodemode.Executor);
   # it drives the apis shim and is not injected as inert data.
   defp encodable_globals(globals), do: Map.delete(globals, "apiNames")
 
-  defp preamble(globals) do
+  defp preamble(globals, callbacks) do
     api_names = globals |> Map.get("apiNames", []) |> Enum.map(&to_string/1)
 
     """
@@ -197,24 +200,43 @@ defmodule OapiCodemode.Executor.SafeJS do
     globalThis.console.error = globalThis.console.log;
     globalThis.console.warn = globalThis.console.log;
     Object.assign(globalThis, #{@load_fn}());
-    const apis = #{apis_literal(api_names)};
+    const host = #{host_literal(Map.keys(callbacks))};
+    const apis = #{apis_literal(api_names, callbacks)};
     """
+  end
+
+  # The `host` object of `OapiCodemode.Executor`: one property per named
+  # callback, forwarding its arguments as the list the callback expects.
+  # `const`, in the same script scope as the guest arrow, so guest code can
+  # neither reach it through globalThis nor replace it for a later call.
+  defp host_literal(names) do
+    literal(names, fn name ->
+      "#{Jason.encode!(to_string(name))}: (...a) => #{host_fn(name)}(...a)"
+    end)
   end
 
   # Each entry closes over its own name via a JSON-encoded key, so a request
   # always tells the host which API it addressed and an exotic name can't
   # break out of the object literal.
-  defp apis_literal([]), do: "{}"
+  defp apis_literal(api_names, callbacks) do
+    available? = Map.has_key?(callbacks, :request)
 
-  defp apis_literal(api_names) do
-    entries =
-      Enum.map_join(api_names, ", ", fn name ->
-        key = Jason.encode!(name)
-        "#{key}: { request: (o) => #{@request_fn}(#{key}, o) }"
-      end)
-
-    "{ " <> entries <> " }"
+    literal(api_names, fn name ->
+      key = Jason.encode!(name)
+      "#{key}: { request: #{request_thunk(available?, key)} }"
+    end)
   end
+
+  defp request_thunk(true, key), do: "(o) => host.request(#{key}, o)"
+
+  # A run with no `:request` callback (a search run) still gets `apis` if it
+  # was given api names: calling it must say what is missing, not
+  # "undefined is not a function".
+  defp request_thunk(false, _key),
+    do: ~s|() => { throw new Error("request is not available for this run"); }|
+
+  defp literal([], _entry), do: "{}"
+  defp literal(names, entry), do: "{ " <> Enum.map_join(names, ", ", entry) <> " }"
 
   defp to_result({:ok, value}, _timeout), do: {:ok, %{value: value, logs: logs()}}
 

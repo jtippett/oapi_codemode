@@ -169,7 +169,11 @@ defmodule OapiCodemode.Executor.Deno do
         type: "start",
         code: code,
         globals: env.globals,
-        apiNames: Map.get(env.globals, "apiNames", [])
+        apiNames: Map.get(env.globals, "apiNames", []),
+        # The names bootstrap.ts builds `host` out of: only what this run
+        # supplied, so `host.<name>` cannot name a callback that does not
+        # exist and the protocol carries no name we would refuse anyway.
+        callbacks: Enum.map(Map.keys(env.callbacks), &to_string/1)
       })
 
     Port.command(port, start_msg <> "\n")
@@ -244,18 +248,25 @@ defmodule OapiCodemode.Executor.Deno do
     Task.start(fn ->
       reply =
         try do
-          case {name, args} do
-            {"request", [api_name, req_opts]} when is_map_key(callbacks, :request) ->
-              {:ok, callbacks.request.(api_name, req_opts)}
-
-            _ ->
-              {:error, "unknown callback #{name}"}
+          case fetch_callback(callbacks, name) do
+            {:ok, fun} when is_list(args) -> {:ok, fun.(args)}
+            _ -> {:error, "unknown callback #{name}"}
           end
         rescue
           e -> {:error, Exception.message(e) |> String.split("\n") |> hd()}
         end
 
       send(parent, {:callback_reply, id, reply})
+    end)
+  end
+
+  # The name arrives over the port as a string. Matched by comparing the
+  # supplied keys' own string forms rather than converting it to an atom:
+  # a forged protocol line then cannot reach any callback this run did not
+  # supply, and cannot mint an atom either.
+  defp fetch_callback(callbacks, name) do
+    Enum.find_value(callbacks, :error, fn {key, fun} ->
+      if Atom.to_string(key) == name, do: {:ok, fun}
     end)
   end
 

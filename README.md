@@ -454,7 +454,9 @@ dropped. Prefer SafeJS unless you specifically want zapcode's interpreter.
 
 **`OapiCodemode.Executor.Mock`** — the test executor: the "sandbox" is an
 Elixir function you set per test with `set_response/1`, receiving the code
-string and the `env` whose `callbacks.request` you can invoke directly. It
+string and the `env` whose named callbacks (`callbacks.request`,
+`callbacks.describe`) you can invoke directly — each takes the argument
+list guest code would have passed. It
 ships in `lib/` so downstream hosts can point their whole test env at it.
 
 ## A complete integration
@@ -625,7 +627,7 @@ guest code would:
 ```elixir
 test "the read tool round-trips a GET through the host's plumbing" do
   OapiCodemode.Executor.Mock.set_response(fn _code, env ->
-    response = env.callbacks.request.("billing", %{"method" => "GET", "path" => "/invoices"})
+    response = env.callbacks.request.(["billing", %{"method" => "GET", "path" => "/invoices"}])
     {:ok, %{value: response, logs: []}}
   end)
 

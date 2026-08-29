@@ -79,7 +79,7 @@ defmodule OapiCodemode.Executor.DenoTest do
   end
 
   test "request callback round-trips" do
-    callback = fn "petstore", %{"path" => "/pets"} ->
+    callback = fn ["petstore", %{"path" => "/pets"}] ->
       %{"status" => 200, "body" => %{"n" => 1}}
     end
 
@@ -94,10 +94,31 @@ defmodule OapiCodemode.Executor.DenoTest do
              )
   end
 
+  test "every named callback is on host, and only those the run supplied" do
+    describe = fn ["petstore", ids] -> %{"asked" => ids} end
+
+    code = """
+    async () => ({
+      described: await host.describe("petstore", ["createPet"]),
+      names: Object.keys(host),
+      request: typeof host.request
+    })
+    """
+
+    assert {:ok, %{value: value}} =
+             Deno.run(code, %{globals: %{}, callbacks: %{describe: describe}}, timeout: 10_000)
+
+    assert value == %{
+             "described" => %{"asked" => ["createPet"]},
+             "names" => ["describe"],
+             "request" => "undefined"
+           }
+  end
+
   test "concurrent callbacks via Promise.all" do
     test_pid = self()
 
-    callback = fn "a", %{"path" => path} ->
+    callback = fn ["a", %{"path" => path}] ->
       send(test_pid, {:called, path})
       Process.sleep(300)
       %{"path" => path}
@@ -126,7 +147,7 @@ defmodule OapiCodemode.Executor.DenoTest do
   end
 
   test "callback errors become JS exceptions the code can catch" do
-    callback = fn _, _ -> raise "credential resolution failed" end
+    callback = fn [_, _] -> raise "credential resolution failed" end
 
     code =
       ~s|async () => { try { await apis.a.request({ path: "/x" }); return "no"; } catch (e) { return e.message; } }|
@@ -211,7 +232,7 @@ defmodule OapiCodemode.Executor.DenoTest do
   # The timeout is now a real wall-clock deadline.
   test "callback traffic cannot outlive the timeout (deadline, not idle timer)" do
     test_pid = self()
-    callback = fn "a", _req -> %{"status" => 200} end
+    callback = fn ["a", _req] -> %{"status" => 200} end
 
     code = ~s|async () => {
       for (;;) {

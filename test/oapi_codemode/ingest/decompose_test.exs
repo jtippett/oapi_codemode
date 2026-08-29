@@ -1,0 +1,708 @@
+defmodule OapiCodemode.Ingest.DecomposeTest do
+  use ExUnit.Case, async: true
+
+  alias OapiCodemode.{Decomposed, Ingest}
+  alias OapiCodemode.Fixtures
+
+  defp decompose!(raw) do
+    assert {:ok, %Decomposed{} = decomposed} = Ingest.decompose(raw)
+    decomposed
+  end
+
+  defp json(map), do: Jason.encode!(map)
+
+  defp op(decomposed, id), do: Enum.find(decomposed.operations, &(&1.id == id))
+
+  # A minimal valid 3.x document with the given paths/components merged in.
+  defp spec(overrides) do
+    Map.merge(
+      %{
+        "openapi" => "3.1.0",
+        "info" => %{"title" => "T", "version" => "1"},
+        "paths" => %{}
+      },
+      overrides
+    )
+  end
+
+  describe "canonical form and hash" do
+    test "keys are sorted at every level and the encoding is minified" do
+      decomposed =
+        decompose!(
+          json(%{
+            "openapi" => "3.1.0",
+            "paths" => %{},
+            "info" => %{"version" => "1", "title" => "T"}
+          })
+        )
+
+      assert decomposed.canonical ==
+               ~s({"info":{"title":"T","version":"1"},"openapi":"3.1.0","paths":{}})
+    end
+
+    test "content_hash is the lowercase hex sha256 of the canonical form" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+
+      assert decomposed.content_hash ==
+               :crypto.hash(:sha256, decomposed.canonical) |> Base.encode16(case: :lower)
+    end
+
+    test "is stable across source key order" do
+      a = decompose!(json(spec(%{"paths" => %{"/a" => %{"get" => %{"responses" => %{}}}}})))
+
+      b =
+        decompose!(
+          json(%{
+            "paths" => %{"/a" => %{"get" => %{"responses" => %{}}}},
+            "info" => %{"version" => "1", "title" => "T"},
+            "openapi" => "3.1.0"
+          })
+        )
+
+      assert a.canonical == b.canonical
+      assert a.content_hash == b.content_hash
+    end
+
+    test "is stable across JSON and YAML sources of the same document" do
+      from_json =
+        decompose!(
+          json(%{
+            "openapi" => "3.1.0",
+            "info" => %{"title" => "T", "version" => "1"},
+            "paths" => %{
+              "/things" => %{
+                "get" => %{
+                  "operationId" => "getThings",
+                  "responses" => %{"200" => %{"description" => "ok"}}
+                }
+              }
+            }
+          })
+        )
+
+      from_yaml =
+        decompose!("""
+        openapi: "3.1.0"
+        paths:
+          /things:
+            get:
+              responses:
+                "200":
+                  description: ok
+              operationId: getThings
+        info:
+          version: "1"
+          title: T
+        """)
+
+      assert from_json.canonical == from_yaml.canonical
+      assert from_json.content_hash == from_yaml.content_hash
+    end
+
+    test "re-decomposing the canonical form reproduces the same interpretation" do
+      # The store keeps `canonical` as the evidence and rebuilds projections
+      # from it, so decomposing it again must be a fixed point.
+      for raw <- [Fixtures.clean_3_1(), Fixtures.dirty_3_0(), Fixtures.x_api()] do
+        first = decompose!(raw)
+        again = decompose!(first.canonical)
+
+        assert again.canonical == first.canonical
+        assert again.content_hash == first.content_hash
+        assert again.spec == first.spec
+        assert again.projection == first.projection
+        assert again.operations == first.operations
+        assert again.components == first.components
+      end
+    end
+
+    test "hash changes when content changes" do
+      a = decompose!(json(spec(%{})))
+      b = decompose!(json(spec(%{"info" => %{"title" => "T", "version" => "2"}})))
+
+      refute a.content_hash == b.content_hash
+    end
+  end
+
+  describe "spec fields" do
+    test "carry the document's own values verbatim" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+
+      assert decomposed.spec.title == "Petstore"
+      assert decomposed.spec.version == "1.0.0"
+      assert decomposed.spec.openapi == "3.1.0"
+      assert decomposed.spec.servers == [%{"url" => "https://petstore.example.com/v1"}]
+      assert decomposed.spec.security == [%{"bearerAuth" => []}]
+    end
+
+    test "non-string title and version become nil" do
+      decomposed = decompose!(json(spec(%{"info" => %{"title" => 42, "version" => ["1"]}})))
+
+      assert decomposed.spec.title == nil
+      assert decomposed.spec.version == nil
+    end
+
+    test "a malformed info object is tolerated" do
+      decomposed = decompose!(json(spec(%{"info" => "nope"})))
+
+      assert decomposed.spec.title == nil
+      assert decomposed.spec.version == nil
+    end
+
+    test "servers entries without a string url are dropped" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "servers" => [
+                %{"url" => 7},
+                "nope",
+                %{"url" => "https://ok.example.com"}
+              ]
+            })
+          )
+        )
+
+      assert decomposed.spec.servers == [%{"url" => "https://ok.example.com"}]
+    end
+
+    test "a non-list servers field becomes an empty list" do
+      decomposed = decompose!(json(spec(%{"servers" => "https://nope.example.com"})))
+
+      assert decomposed.spec.servers == []
+    end
+  end
+
+  describe "projection" do
+    test "counts operations, unions tags and records the decomposer version" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+
+      assert decomposed.projection.operation_count == 4
+      assert decomposed.projection.tags == ["pets"]
+      assert decomposed.projection.decomposer_version == Ingest.decomposer_version()
+      assert decomposed.projection.decomposer_version == 1
+    end
+
+    test "index_bytes is the encoded size of the slim index entries" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+
+      expected =
+        decomposed.operations
+        |> Enum.map(
+          &%{
+            "id" => &1.id,
+            "method" => &1.method,
+            "path" => &1.path,
+            "summary" => &1.summary,
+            "tags" => &1.tags,
+            "params" => &1.param_index
+          }
+        )
+        |> Jason.encode!()
+        |> byte_size()
+
+      assert decomposed.projection.index_bytes == expected
+    end
+
+    test "security schemes have their Reference Objects resolved" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{
+                "securitySchemes" => %{
+                  "bearerAuth" => %{"$ref" => "#/components/x-shared/bearer"},
+                  "keyAuth" => %{"type" => "apiKey", "in" => "header", "name" => "X-Key"}
+                },
+                "x-shared" => %{"bearer" => %{"type" => "http", "scheme" => "bearer"}}
+              }
+            })
+          )
+        )
+
+      assert decomposed.projection.security_schemes == %{
+               "bearerAuth" => %{"type" => "http", "scheme" => "bearer"},
+               "keyAuth" => %{"type" => "apiKey", "in" => "header", "name" => "X-Key"}
+             }
+    end
+
+    test "an unresolvable security scheme reference is marked, not raised" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{"securitySchemes" => %{"a" => %{"$ref" => "#/nope/nope"}}}
+            })
+          )
+        )
+
+      assert decomposed.projection.security_schemes == %{"a" => %{"$unresolved" => "#/nope/nope"}}
+    end
+
+    test "tags keeps only string tags, sorted and deduped" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{"get" => %{"tags" => ["z", 7, "a"], "responses" => %{}}},
+                "/b" => %{"get" => %{"tags" => ["a"], "responses" => %{}}}
+              }
+            })
+          )
+        )
+
+      assert decomposed.projection.tags == ["a", "z"]
+    end
+  end
+
+  describe "operations" do
+    test "carry description, responses and deprecated" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{
+                  "get" => %{
+                    "operationId" => "getA",
+                    "summary" => "Get A",
+                    "description" => "The long story",
+                    "deprecated" => true,
+                    "responses" => %{"200" => %{"description" => "ok"}}
+                  }
+                }
+              }
+            })
+          )
+        )
+
+      operation = op(decomposed, "getA")
+
+      assert operation.summary == "Get A"
+      assert operation.description == "The long story"
+      assert operation.deprecated == true
+      assert operation.responses == %{"200" => %{"description" => "ok"}}
+    end
+
+    test "deprecated is only true for a literal true" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{
+                  "get" => %{"operationId" => "getA", "deprecated" => "yes", "responses" => %{}}
+                },
+                "/b" => %{"get" => %{"operationId" => "getB", "responses" => %{}}}
+              }
+            })
+          )
+        )
+
+      assert op(decomposed, "getA").deprecated == false
+      assert op(decomposed, "getB").deprecated == false
+    end
+
+    test "a non-string operationId is treated as absent and the id is derived" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{"/things" => %{"get" => %{"operationId" => 12, "responses" => %{}}}}
+            })
+          )
+        )
+
+      assert [operation] = decomposed.operations
+      assert operation.id == "get_things"
+    end
+
+    test "non-string summary and description become nil" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{
+                  "get" => %{
+                    "operationId" => "getA",
+                    "summary" => %{},
+                    "description" => 3,
+                    "responses" => %{}
+                  }
+                }
+              }
+            })
+          )
+        )
+
+      operation = op(decomposed, "getA")
+
+      assert operation.summary == nil
+      assert operation.description == nil
+    end
+
+    test "summary falls back to a string description" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{
+                  "get" => %{
+                    "operationId" => "getA",
+                    "description" => "Only this",
+                    "responses" => %{}
+                  }
+                }
+              }
+            })
+          )
+        )
+
+      assert op(decomposed, "getA").summary == "Only this"
+    end
+
+    test "tags keeps only its string elements" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{
+                "/a" => %{
+                  "get" => %{
+                    "operationId" => "getA",
+                    "tags" => ["ok", 1, nil, %{}],
+                    "responses" => %{}
+                  }
+                }
+              }
+            })
+          )
+        )
+
+      assert op(decomposed, "getA").tags == ["ok"]
+    end
+
+    test "a non-map responses field becomes nil" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "paths" => %{"/a" => %{"get" => %{"operationId" => "getA", "responses" => "ok"}}}
+            })
+          )
+        )
+
+      assert op(decomposed, "getA").responses == nil
+    end
+  end
+
+  describe "parameter references" do
+    @param_spec %{
+      "openapi" => "3.1.0",
+      "info" => %{"title" => "T", "version" => "1"},
+      "components" => %{
+        "parameters" => %{
+          "Id" => %{
+            "name" => "id",
+            "in" => "path",
+            "required" => true,
+            "schema" => %{"type" => "string"}
+          },
+          "Verbose" => %{"name" => "verbose", "in" => "query", "schema" => %{"type" => "boolean"}}
+        }
+      },
+      "paths" => %{
+        "/things/{id}" => %{
+          "parameters" => [%{"$ref" => "#/components/parameters/Id"}],
+          "get" => %{
+            "operationId" => "getThing",
+            "parameters" => [%{"$ref" => "#/components/parameters/Verbose"}],
+            "responses" => %{}
+          }
+        }
+      }
+    }
+
+    test "param_index records name, in and required from the referenced parameter" do
+      decomposed = decompose!(json(@param_spec))
+      operation = op(decomposed, "getThing")
+
+      assert operation.param_index == [
+               %{"name" => "id", "in" => "path", "required" => true},
+               %{"name" => "verbose", "in" => "query", "required" => false}
+             ]
+    end
+
+    test "the $ref itself is kept in parameters — nothing is inlined" do
+      decomposed = decompose!(json(@param_spec))
+
+      assert op(decomposed, "getThing").parameters == [
+               %{"$ref" => "#/components/parameters/Id"},
+               %{"$ref" => "#/components/parameters/Verbose"}
+             ]
+    end
+
+    test "an operation-level $ref overrides a path-level parameter with the same name and in" do
+      spec =
+        put_in(@param_spec, ["paths", "/things/{id}", "get", "parameters"], [
+          %{"$ref" => "#/components/parameters/Id"}
+        ])
+
+      decomposed = decompose!(json(spec))
+      operation = op(decomposed, "getThing")
+
+      assert operation.parameters == [%{"$ref" => "#/components/parameters/Id"}]
+      assert operation.param_index == [%{"name" => "id", "in" => "path", "required" => true}]
+    end
+
+    test "a path-level $ref is overridden by an inline operation-level parameter" do
+      spec =
+        put_in(@param_spec, ["paths", "/things/{id}", "get", "parameters"], [
+          %{
+            "name" => "id",
+            "in" => "path",
+            "required" => true,
+            "schema" => %{"type" => "integer"}
+          }
+        ])
+
+      decomposed = decompose!(json(spec))
+      operation = op(decomposed, "getThing")
+
+      assert operation.parameters == [
+               %{
+                 "name" => "id",
+                 "in" => "path",
+                 "required" => true,
+                 "schema" => %{"type" => "integer"}
+               }
+             ]
+
+      assert operation.param_index == [%{"name" => "id", "in" => "path", "required" => true}]
+    end
+
+    test "a dangling parameter $ref yields a nameless identity rather than raising" do
+      spec =
+        put_in(@param_spec, ["paths", "/things/{id}", "get", "parameters"], [
+          %{"$ref" => "#/components/parameters/Missing"}
+        ])
+
+      decomposed = decompose!(json(spec))
+      operation = op(decomposed, "getThing")
+
+      assert %{"name" => nil, "in" => nil, "required" => false} in operation.param_index
+    end
+  end
+
+  describe "payload refs stay lazy" do
+    test "request body and response schemas keep their $refs" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+      create = op(decomposed, "createPet")
+
+      assert create.request_body["schema"] == %{"$ref" => "#/components/schemas/Pet"}
+    end
+
+    test "a requestBody that is itself a Reference Object is kept verbatim" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{
+                "requestBodies" => %{
+                  "Thing" => %{
+                    "content" => %{"application/json" => %{"schema" => %{"type" => "object"}}}
+                  }
+                }
+              },
+              "paths" => %{
+                "/a" => %{
+                  "post" => %{
+                    "operationId" => "postA",
+                    "requestBody" => %{"$ref" => "#/components/requestBodies/Thing"},
+                    "responses" => %{}
+                  }
+                }
+              }
+            })
+          )
+        )
+
+      assert op(decomposed, "postA").request_body == %{
+               "$ref" => "#/components/requestBodies/Thing"
+             }
+    end
+
+    test "a self-referential schema is not expanded" do
+      decomposed = decompose!(Fixtures.dirty_3_0())
+      create = op(decomposed, "post_nodes")
+
+      assert create.request_body["schema"] == %{"$ref" => "#/components/schemas/Node"}
+
+      assert decomposed.components["schemas"]["Node"]["properties"]["parent"] == %{
+               "$ref" => "#/components/schemas/Node"
+             }
+    end
+  end
+
+  describe "components" do
+    test "the standard kinds are kept verbatim" do
+      decomposed = decompose!(Fixtures.clean_3_1())
+
+      assert decomposed.components["schemas"]["Pet"]["type"] == "object"
+
+      assert decomposed.components["securitySchemes"]["bearerAuth"] == %{
+               "type" => "http",
+               "scheme" => "bearer"
+             }
+    end
+
+    test "examples and x-* extension keys under components are dropped" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{
+                "schemas" => %{"A" => %{"type" => "string"}},
+                "examples" => %{"E" => %{"value" => 1}},
+                "x-shared" => %{"S" => %{"type" => "string"}},
+                "notAKind" => %{"N" => %{}}
+              }
+            })
+          )
+        )
+
+      assert Map.keys(decomposed.components) == ["schemas"]
+    end
+
+    test "a malformed components field is tolerated" do
+      decomposed = decompose!(json(spec(%{"components" => "nope"})))
+
+      assert decomposed.components == %{}
+    end
+  end
+
+  describe "path item references" do
+    test "a Path Item $ref is resolved so its operations become rows" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{
+                "pathItems" => %{
+                  "Things" => %{
+                    "get" => %{"operationId" => "listThings", "responses" => %{}},
+                    "parameters" => [%{"name" => "page", "in" => "query"}]
+                  }
+                }
+              },
+              "paths" => %{"/things" => %{"$ref" => "#/components/pathItems/Things"}}
+            })
+          )
+        )
+
+      operation = op(decomposed, "listThings")
+
+      assert operation.method == "get"
+      assert operation.path == "/things"
+      assert operation.param_index == [%{"name" => "page", "in" => "query", "required" => false}]
+    end
+
+    test "an unresolvable Path Item $ref contributes no operations" do
+      decomposed =
+        decompose!(
+          json(spec(%{"paths" => %{"/things" => %{"$ref" => "#/components/pathItems/Gone"}}}))
+        )
+
+      assert decomposed.operations == []
+      assert decomposed.projection.operation_count == 0
+    end
+  end
+
+  describe "per-node size cap" do
+    @big String.duplicate("a", 1_100_000)
+
+    test "an operation whose row exceeds 1 MB is rejected with a pointer" do
+      raw =
+        json(
+          spec(%{
+            "paths" => %{
+              "/things" => %{
+                "get" => %{
+                  "operationId" => "getThings",
+                  "parameters" => [%{"name" => "q", "in" => "query", "description" => @big}],
+                  "responses" => %{}
+                }
+              }
+            }
+          })
+        )
+
+      assert {:error, {:node_too_large, "#/paths/~1things/get"}} = Ingest.decompose(raw)
+    end
+
+    test "a component that exceeds 1 MB is rejected with a pointer" do
+      raw =
+        json(
+          spec(%{
+            "components" => %{
+              "schemas" => %{"Big/Name" => %{"type" => "string", "description" => @big}}
+            }
+          })
+        )
+
+      assert {:error, {:node_too_large, "#/components/schemas/Big~1Name"}} = Ingest.decompose(raw)
+    end
+
+    test "a large document made of small nodes is accepted" do
+      paths =
+        for i <- 1..200, into: %{} do
+          {"/things/#{i}",
+           %{
+             "get" => %{
+               "operationId" => "get#{i}",
+               "description" => String.duplicate("b", 20_000),
+               "responses" => %{}
+             }
+           }}
+        end
+
+      decomposed = decompose!(json(spec(%{"paths" => paths})))
+
+      assert decomposed.projection.operation_count == 200
+    end
+  end
+
+  describe "malformed input" do
+    test "a non-3.x document is rejected by the parser" do
+      assert {:error, {:invalid_spec, _}} = Ingest.decompose(json(%{"swagger" => "2.0"}))
+    end
+
+    test "unparseable bytes are rejected" do
+      assert {:error, {:parse_error, _}} = Ingest.decompose("{oops")
+    end
+
+    test "an unguarded raise is downgraded to {:error, {:malformed_spec, _}}" do
+      # A YAML mapping key that is itself a collection reaches `to_string/1`
+      # in the parser and raises; the backstop catches it, as it does for
+      # `ingest/1` (see `OapiCodemode.IngestTest`).
+      raw = """
+      openapi: "3.1.0"
+      paths:
+        ? {a: 1}
+        : get:
+            responses: {}
+      """
+
+      assert {:error, {:malformed_spec, message}} = Ingest.decompose(raw)
+      assert is_binary(message)
+    end
+  end
+
+  describe "the existing ingest/1 path" do
+    test "still produces an Artifact" do
+      assert {:ok, %OapiCodemode.Artifact{}} = Ingest.ingest(Fixtures.clean_3_1())
+    end
+  end
+end

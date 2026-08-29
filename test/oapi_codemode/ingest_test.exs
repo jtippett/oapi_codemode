@@ -152,43 +152,35 @@ defmodule OapiCodemode.IngestTest do
     end
   end
 
+  # A YAML mapping whose *key* is itself a collection (`? {a: 1}`), which
+  # `Parser.stringify_keys/1` hands to `to_string/1` — no `String.Chars`
+  # implementation covers a nested collection, so it raises. Not a site
+  # covered by any of the targeted lenient-ignore guards (key shape isn't
+  # validated anywhere) — exactly the kind of "next unaudited crash site"
+  # the backstop exists for. The site this test used before, a non-string
+  # `operationId`, is now explicitly coerced in `Normalize` because the
+  # operation row is typed.
+  defp collection_key_yaml(key_value) do
+    """
+    openapi: "3.1.0"
+    paths:
+      ? {a: #{key_value}}
+      : get:
+          responses: {}
+    """
+  end
+
   describe "rescue backstop" do
     test "downgrades an unguarded raise to {:error, {:malformed_spec, _}} instead of crashing" do
-      # `operationId` colliding across two operations, where the shared id
-      # is a non-string JSON value (a map): `dedupe_ids/1` interpolates the
-      # second occurrence's id into a string (`"#{op.id}_2"`), and `Map`
-      # has no `String.Chars` implementation, so this raises
-      # `Protocol.UndefinedError`. Not a site covered by any of the
-      # targeted lenient-ignore guards above (operationId shape isn't
-      # validated anywhere) — exactly the kind of "next unaudited crash
-      # site" the backstop exists for.
-      raw =
-        Jason.encode!(%{
-          "openapi" => "3.1.0",
-          "paths" => %{
-            "/a" => %{"get" => %{"operationId" => %{"weird" => "id"}, "responses" => %{}}},
-            "/b" => %{"get" => %{"operationId" => %{"weird" => "id"}, "responses" => %{}}}
-          }
-        })
-
-      assert {:error, {:malformed_spec, message}} = Ingest.ingest(raw)
+      assert {:error, {:malformed_spec, message}} = Ingest.ingest(collection_key_yaml("1"))
       assert is_binary(message)
-      assert message =~ "String.Chars"
+      assert message =~ "cannot convert the given list to a string"
     end
 
     test "truncates an oversized exception message rather than embedding the whole spec" do
       huge = String.duplicate("a", 10_000)
 
-      raw =
-        Jason.encode!(%{
-          "openapi" => "3.1.0",
-          "paths" => %{
-            "/a" => %{"get" => %{"operationId" => %{"weird" => huge}, "responses" => %{}}},
-            "/b" => %{"get" => %{"operationId" => %{"weird" => huge}, "responses" => %{}}}
-          }
-        })
-
-      assert {:error, {:malformed_spec, message}} = Ingest.ingest(raw)
+      assert {:error, {:malformed_spec, message}} = Ingest.ingest(collection_key_yaml(huge))
       assert String.length(message) < 1_000
       assert String.ends_with?(message, "... (truncated)")
     end

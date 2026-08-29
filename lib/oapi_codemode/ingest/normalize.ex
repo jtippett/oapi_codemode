@@ -1,13 +1,33 @@
 defmodule OapiCodemode.Ingest.Normalize do
   @moduledoc """
-  Extracts a flat operation list from a dereferenced spec, deriving stable
-  readable ids where operationId is missing (the oaskit `cards_freeze_ALTIJVI`
-  lesson: never trust upstream ids to exist or be usable).
+  Extracts a flat operation list from a spec, deriving stable readable ids
+  where operationId is missing (the oaskit `cards_freeze_ALTIJVI` lesson:
+  never trust upstream ids to exist or be usable).
+
+  Works on a dereferenced document (the legacy `Ingest.ingest/1` path) and
+  on a document whose payload `$ref`s are still intact (`decompose/1`).
+  For the latter, parameters are **identity-resolved**: a parameter
+  Reference Object is followed only far enough to learn `{name, in,
+  required}` — recorded in `param_index` and used for the OpenAPI
+  path/operation merge — while `parameters` keeps the `$ref`. Nothing
+  referenced is ever inlined here.
+
+  Fields are scalar-coerced because they become typed store columns: a
+  non-string `operationId` is treated as absent, non-string `summary` and
+  `description` become nil, `tags` keeps only its string elements,
+  `deprecated` is `=== true`. This is the same lenient-ignore policy as
+  the shape guards below, applied to values rather than shapes.
   """
 
-  alias OapiCodemode.Operation
+  alias OapiCodemode.{Operation, Pointer}
 
   @methods ~w(get post put patch delete head options)
+
+  # A parameter Reference Object may point at another Reference Object.
+  # Chains are pathological, so bound the walk rather than tracking a
+  # visited set: a cycle or an absurd chain yields a nameless identity,
+  # which merges and indexes harmlessly.
+  @max_ref_hops 10
 
   @doc """
   The HTTP methods this module extracts operations for.
@@ -40,35 +60,50 @@ defmodule OapiCodemode.Ingest.Normalize do
     path_level_params = param_list(Map.get(item, "parameters", []))
 
     for method <- @methods, op = item[method], is_map(op) do
+      parameters =
+        merge_parameters(path_level_params, param_list(Map.get(op, "parameters", [])), spec)
+
       %Operation{
-        id: op["operationId"] || derive_id(method, path),
+        id: string_or_nil(op["operationId"]) || derive_id(method, path),
         method: method,
         path: path,
         segments: parse_segments(path),
-        summary: op["summary"] || op["description"],
-        tags: list_or_empty(op["tags"]),
-        parameters:
-          merge_parameters(path_level_params, param_list(Map.get(op, "parameters", []))),
+        summary: string_or_nil(op["summary"]) || string_or_nil(op["description"]),
+        description: string_or_nil(op["description"]),
+        tags: op["tags"] |> list_or_empty() |> Enum.filter(&is_binary/1),
+        parameters: parameters,
+        param_index: Enum.map(parameters, &param_identity(&1, spec)),
         request_body: extract_body(op["requestBody"]),
-        security: op["security"] || spec["security"]
+        responses: map_or_nil(op["responses"]),
+        deprecated: op["deprecated"] === true,
+        security: list_or_nil(op["security"]) || list_or_nil(spec["security"])
       }
     end
   end
 
   defp path_operations(_path, _item, _spec), do: []
 
-  # Lenient-ignore policy (see `paths_map/1` above): a `tags` field that
-  # isn't a list is dropped rather than raising — same policy applied
-  # consistently across the module: malformed fields are ignored, never
-  # fatal. This only guards the field's own shape (list vs. not); for
-  # `parameters`, whose elements are read individually further down the
-  # pipeline (`param_key/1`), see `param_list/1` below.
+  # Lenient-ignore policy (see `paths_map/1` above): a field that isn't the
+  # shape the spec promises is dropped rather than raising — same policy
+  # applied consistently across the module: malformed fields are ignored,
+  # never fatal. `list_or_empty/1` only guards the field's own shape (list
+  # vs. not); for `parameters`, whose elements are read individually
+  # further down the pipeline (`param_identity/2`), see `param_list/1`.
   defp list_or_empty(list) when is_list(list), do: list
   defp list_or_empty(_), do: []
 
+  defp list_or_nil(list) when is_list(list), do: list
+  defp list_or_nil(_), do: nil
+
+  defp map_or_nil(map) when is_map(map), do: map
+  defp map_or_nil(_), do: nil
+
+  defp string_or_nil(value) when is_binary(value), do: value
+  defp string_or_nil(_), do: nil
+
   # `parameters` needs a stronger guard than `list_or_empty/1`: even when
-  # the field is a list, individual elements are dereferenced later
-  # (`param_key/1` reads `param["name"]`/`param["in"]`), so a list
+  # the field is a list, individual elements are read for their identity
+  # (`param_identity/2` reads `param["name"]`/`param["in"]`), so a list
   # containing a non-map element (e.g. `["nope"]`) would still raise.
   # Lenient-ignore policy applies per-element too: a malformed parameter
   # entry is dropped, its well-formed siblings are kept.
@@ -79,16 +114,45 @@ defmodule OapiCodemode.Ingest.Normalize do
   # duplicating it. Path-level params without an override are kept in their
   # original order, followed by all operation-level params (overrides in
   # their operation-level position, plus any operation-only additions).
-  defp merge_parameters(path_level_params, op_params) do
-    op_keys = MapSet.new(op_params, &param_key/1)
+  # The key is the *resolved* identity, so the override still applies when
+  # either side is a Reference Object.
+  defp merge_parameters(path_level_params, op_params, root) do
+    op_keys = MapSet.new(op_params, &param_key(&1, root))
 
     kept_path_level =
-      Enum.reject(path_level_params, fn param -> MapSet.member?(op_keys, param_key(param)) end)
+      Enum.reject(path_level_params, fn param ->
+        MapSet.member?(op_keys, param_key(param, root))
+      end)
 
     kept_path_level ++ op_params
   end
 
-  defp param_key(param), do: {param["name"], param["in"]}
+  defp param_key(param, root) do
+    identity = param_identity(param, root)
+    {identity["name"], identity["in"]}
+  end
+
+  # The `{name, in, required}` identity of one parameter, following a
+  # same-document Reference Object to reach it.
+  defp param_identity(param, root) do
+    resolved = follow_ref(param, root, @max_ref_hops)
+
+    %{
+      "name" => string_or_nil(resolved["name"]),
+      "in" => string_or_nil(resolved["in"]),
+      "required" => resolved["required"] === true
+    }
+  end
+
+  defp follow_ref(%{"$ref" => ref}, root, hops) when is_binary(ref) and hops > 0 do
+    case Pointer.resolve(root, ref) do
+      {:ok, target} when is_map(target) -> follow_ref(target, root, hops - 1)
+      _ -> %{}
+    end
+  end
+
+  defp follow_ref(param, _root, _hops) when is_map(param), do: param
+  defp follow_ref(_param, _root, _hops), do: %{}
 
   defp derive_id(method, path) do
     suffix =
@@ -102,7 +166,9 @@ defmodule OapiCodemode.Ingest.Normalize do
     "#{method}_#{suffix}"
   end
 
-  defp parse_segments(path) do
+  @doc "Splits a path template into literal segments and `{:param, name}` holes."
+  @spec parse_segments(String.t()) :: [String.t() | {:param, String.t()}]
+  def parse_segments(path) do
     path
     |> String.split("/", trim: true)
     |> Enum.map(fn
@@ -112,6 +178,12 @@ defmodule OapiCodemode.Ingest.Normalize do
   end
 
   defp extract_body(nil), do: nil
+
+  # A `requestBody` that is itself a Reference Object is kept verbatim: the
+  # content type and schema live in the referenced component, and resolving
+  # payload refs is read-time work (`Resolve`), not decompose-time work.
+  # Dropping it here would lose the body from the stored row for good.
+  defp extract_body(%{"$ref" => ref} = body) when is_binary(ref), do: body
 
   # `content` must be a map (media-type -> media object) per the OpenAPI
   # spec; a malformed non-map `content` is treated as no body at all

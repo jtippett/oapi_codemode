@@ -11,6 +11,8 @@ defmodule OapiCodemode.Ingest.Deref do
   being expanded above it) and must be recomputed for every call site.
   """
 
+  alias OapiCodemode.Pointer
+
   @spec dereference(map()) :: map()
   def dereference(spec) when is_map(spec) do
     {result, _cache, _circular?} = walk(spec, spec, MapSet.new(), %{})
@@ -31,7 +33,7 @@ defmodule OapiCodemode.Ingest.Deref do
         {Map.fetch!(cache, ref), cache, false}
 
       true ->
-        case resolve_pointer(root, ref) do
+        case Pointer.resolve(root, ref) do
           {:ok, target} ->
             {result, cache, circular?} = walk(target, root, MapSet.put(stack, ref), cache)
             cache = if circular?, do: cache, else: Map.put(cache, ref, result)
@@ -64,18 +66,6 @@ defmodule OapiCodemode.Ingest.Deref do
   end
 
   defp walk(other, _root, _stack, cache), do: {other, cache, false}
-
-  defp resolve_pointer(root, "#/" <> pointer) do
-    pointer
-    |> String.split("/")
-    |> Enum.map(&(&1 |> String.replace("~1", "/") |> String.replace("~0", "~")))
-    |> Enum.reduce_while({:ok, root}, fn key, {:ok, acc} ->
-      case acc do
-        %{^key => value} -> {:cont, {:ok, value}}
-        _ -> {:halt, :error}
-      end
-    end)
-  end
 
   defp ref_name(ref), do: ref |> String.split("/") |> List.last()
 end

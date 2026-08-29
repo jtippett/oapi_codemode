@@ -16,6 +16,10 @@
 - `OapiCodemode.Ingest.Normalize.extract_body/1` is now public, so read-time
   resolution of a `$ref`'d `requestBody` reaches the same `%{"required",
   "content_type", "schema"}` shape as an inline body by construction.
+- `OapiCodemode.Proxy.Matcher.nearest_ids/2`: the five operation ids nearest
+  a given one by Jaro distance, so `describe` can name the near miss an
+  unknown id usually is (the same self-correction the matcher already offers
+  a request that matches no route).
 - `OapiCodemode.Pointer.resolve/3` with `arrays: true` resolves numeric array
   index tokens (RFC 6901). Off by default; every existing caller keeps the
   maps-only walk.
@@ -62,10 +66,21 @@
   must build the `host` object and switch its callback invocation to the
   list form; a host testing with `Executor.Mock` calls
   `env.callbacks.request.([name, opts])`.
-- **Breaking: `search_apis`'s `specs.<api>` global is the slim operation
-  index** — an array of `{id, method, path, summary, tags, params}` — not the
-  dereferenced document. Sandbox code that walked `specs.<api>.paths` must
-  iterate the array instead.
+- **Breaking: `search_apis`'s `specs.<api>` global is `{operations,
+  describe}`, not the dereferenced document.** `specs.<api>.operations` is
+  the slim index — an array of `{id, method, path, summary, tags, params}`,
+  no schemas — and `await specs.<api>.describe(id | [ids])` resolves the
+  operations the model picked in full (parameter schemas, request body,
+  responses, security), reading the spec store per call rather than shipping
+  a document into the sandbox. Sandbox code that walked `specs.<api>.paths`
+  must iterate `specs.<api>.operations` instead. `describe` is metered: at
+  most 10 ids per call, one call charged per id against `:max_calls`, and
+  512 KB of resolved JSON per search run, after which it answers
+  `{id, error: "describe budget exhausted"}`. Refusals — an unknown id (which
+  names the nearest ids), a batch too big, a spent budget, an API outside the
+  call's `:api_allowlist` — are data in the result, never raised errors. The
+  numbers are `OapiCodemode.Tools.describe_limits/0`, which the tool
+  description reads so it states what the callback enforces.
 - `OapiCodemode.SpecStore.OperationSummary` gained `segments`, derived from
   `path` (it is not part of the JSON entry), so the proxy can match against
   the registry's cached index and resolve only the one operation it is about

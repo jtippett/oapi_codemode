@@ -36,6 +36,30 @@ defmodule OapiCodemode.Proxy.MatcherTest do
     assert {:ok, %{id: "listPets"}, _} = Matcher.match(ops, "get", "/pets?limit=5")
   end
 
+  describe "nearest_ids/2" do
+    test "ranks the near miss first and caps at five", %{ops: ops} do
+      ids = Matcher.nearest_ids(ops, "getPets")
+
+      assert length(ids) <= 5
+      assert hd(ids) == "getPet"
+      assert Enum.all?(ids, &(&1 in Enum.map(ops, fn op -> op.id end)))
+    end
+
+    test "an exact id is its own nearest", %{ops: ops} do
+      assert hd(Matcher.nearest_ids(ops, "createPet")) == "createPet"
+    end
+
+    test "ties keep index order, so suggestions are deterministic" do
+      ops = [op("aaa", "get", []), op("bbb", "get", []), op("ccc", "get", [])]
+
+      assert Matcher.nearest_ids(ops, "zzz") == ["aaa", "bbb", "ccc"]
+    end
+
+    test "an empty index suggests nothing" do
+      assert Matcher.nearest_ids([], "createPet") == []
+    end
+  end
+
   # I4: first-match used to depend on caller list order, so a literal route
   # only beat a same-shaped template route by ASCII accident. Candidates
   # must be ranked by specificity: fewer {:param, _} segments wins.

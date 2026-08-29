@@ -70,7 +70,7 @@ defmodule OapiCodemode.EndToEndTest do
           "code" => """
           async () => {
             const hits = [];
-            for (const op of specs.petstore) {
+            for (const op of specs.petstore.operations) {
               if (op.method === "get" && op.tags.includes("pets")) {
                 hits.push({ path: op.path, summary: op.summary });
               }
@@ -148,6 +148,29 @@ defmodule OapiCodemode.EndToEndTest do
              decoded["calls"]
   end
 
+  # The two halves of a search run through the real sandbox: the index is
+  # data the model filters, `describe` is a host round trip for the schemas
+  # that index leaves out — and both must reach the guest as one `specs`.
+  test "search filters the index, then describes the operations it picked", %{opts: opts} do
+    [search, _execute] = OapiCodemode.tools(opts) |> Enum.sort_by(& &1.name, :desc)
+
+    code = """
+    async () => {
+      const ids = specs.petstore.operations
+        .filter(op => op.method === "post")
+        .map(op => op.id);
+      const described = await specs.petstore.describe(ids);
+      return described.map(op => ({ id: op.id, body: op.requestBody.schema.required }));
+    }
+    """
+
+    assert {:ok, found} = search.handler.(%{"code" => code}, %{})
+
+    assert Jason.decode!(found) == [
+             %{"id" => "createPet", "body" => ["name", "species"]}
+           ]
+  end
+
   test "x_api fixture: search finds getPostsById through the real sandbox",
        %{reg: reg} do
     :ok = OapiCodemode.ingest_and_register(reg, "x_api", Fixtures.x_api())
@@ -164,7 +187,7 @@ defmodule OapiCodemode.EndToEndTest do
     code = """
     async () => {
       const hits = [];
-      for (const op of specs.x_api) {
+      for (const op of specs.x_api.operations) {
         if (op.path.includes("tweets")) {
           hits.push({ path: op.path, method: op.method, operationId: op.id });
         }

@@ -46,7 +46,7 @@ defmodule OapiCodemode.SafeJSEndToEndTest do
           "code" => """
           () => {
             const hits = [];
-            for (const op of specs.petstore) {
+            for (const op of specs.petstore.operations) {
               if (op.method === "get" && op.tags.includes("pets")) {
                 hits.push({ path: op.path, summary: op.summary });
               }
@@ -149,7 +149,7 @@ defmodule OapiCodemode.SafeJSEndToEndTest do
     code = """
     () => {
       const hits = [];
-      for (const op of specs.x_api) {
+      for (const op of specs.x_api.operations) {
         if (op.path.includes("tweets")) {
           hits.push({ path: op.path, method: op.method, operationId: op.id });
         }

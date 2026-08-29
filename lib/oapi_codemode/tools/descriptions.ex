@@ -8,48 +8,107 @@ defmodule OapiCodemode.Tools.Descriptions do
 
   @max_tags 40
 
-  @doc "Description for the `search_apis` tool, given `OapiCodemode.Registry.list/1` output."
+  @doc """
+  Description for the `search_apis` tool, given `OapiCodemode.Registry.list/1`
+  output.
+
+  Teaches the two-step shape the index exists for — filter the schema-free
+  index, then `describe` the few operations that survived — including the
+  budgets `OapiCodemode.Tools` enforces on `describe`, read from
+  `Tools.describe_limits/0` so the numbers here are the numbers the callback
+  actually applies.
+  """
   @spec search([{String.t(), struct()}]) :: String.t()
   def search(entries) do
+    limits = OapiCodemode.Tools.describe_limits()
+    api = example_name(entries)
+
     """
     Search the registered APIs' operation indexes by running JavaScript over
-    them. Each API is an array of operations — method, path, summary, tags
-    and parameter names, no schemas. Submit an async arrow function;
-    whatever it returns is your result. Only what you return enters your
-    context.
+    them, then ask for the detail of the few operations you need. Submit an
+    async arrow function; whatever it returns is your result. Only what you
+    return enters your context.
+
+    Both steps happen inside one call to this tool:
+
+    1. `specs.<api>.operations` is the whole index as plain data — method,
+       path, summary, tags and parameter names, no schemas. Filter it in JS.
+    2. `await specs.<api>.describe(id)`, or an array of ids, returns those
+       operations in full: parameter schemas, request body, responses,
+       security.
 
     Registered APIs:
     #{Enum.map_join(entries, "\n", &api_line/1)}
 
     Types:
 
-    interface Operation {
-      id: string;              // the spec's operationId
-      method: string;          // lowercase: "get", "post", ...
-      path: string;            // e.g. "/pets/{petId}"
+    interface Operation {        // an index entry: no schemas
+      id: string;                // the spec's operationId
+      method: string;            // lowercase: "get", "post", ...
+      path: string;              // e.g. "/pets/{petId}"
       summary?: string;
       tags: string[];
       params: Array<{ name: string; in: string; required: boolean }>;
     }
 
-    declare const specs: Record<string, Operation[]>;
+    interface Described {        // what describe() returns
+      id: string;
+      method: string;
+      path: string;
+      summary: string | null;
+      description: string | null;
+      tags: string[];
+      deprecated: boolean;
+      parameters: Array<{ name: string; in: string; required?: boolean; schema?: unknown }>;
+      requestBody: { required: boolean; content_type: string; schema: unknown } | null;
+      responses: Record<string, unknown> | null;   // keyed by status code
+      security: unknown[] | null;                  // names schemes; credentials are server-side
+    }
+
+    declare const specs: Record<string, {
+      operations: Operation[];
+      describe(ids: string | string[]): Promise<Described | Described[]>;
+    }>;
+
+    describe() budgets — filter first, describe only what you need:
+      * at most #{limits.max_ids} ids per call;
+      * each id costs one call against this run's call limit;
+      * one run may resolve #{div(limits.max_bytes, 1024)} KB in total, after
+        which every describe answers
+        `{ id, error: "describe budget exhausted" }`.
+
+    An id the index does not hold comes back as `{ id, error }` naming the
+    nearest ids, rather than throwing, so one bad id never loses the rest of
+    the batch.
+
+    A schema can carry a marker where the document could not be followed:
+    `{ "$circular": name }` for a recursive schema, `{ "$unresolved": ref }`
+    for a ref the document does not define (or an external one), and
+    `{ "$truncated": true }` for a subtree too big for the run's remaining
+    budget.
 
     Examples:
 
     // Find operations by keyword across all APIs
     async () => {
       const results = [];
-      for (const [apiName, operations] of Object.entries(specs)) {
-        for (const op of operations) {
+      for (const [apiName, api] of Object.entries(specs)) {
+        for (const op of api.operations) {
           const text = `${op.id} ${op.summary ?? ""} ${op.tags.join(" ")} ${op.path}`.toLowerCase();
-          if (text.includes("pet")) results.push({ api: apiName, method: op.method.toUpperCase(), path: op.path, summary: op.summary });
+          if (text.includes("pet")) results.push({ api: apiName, method: op.method.toUpperCase(), path: op.path, id: op.id });
         }
       }
       return results;
     }
 
-    // What one operation takes
-    async () => specs.petstore.find(op => op.id === "createPet")?.params
+    // Then get the full detail of the few you picked
+    async () => {
+      const ids = specs.#{api}.operations
+        .filter(op => op.method === "post")
+        .map(op => op.id);
+      const described = await specs.#{api}.describe(ids);
+      return described.map(op => ({ id: op.id, body: op.requestBody, params: op.parameters }));
+    }
     """
   end
 
@@ -180,6 +239,11 @@ defmodule OapiCodemode.Tools.Descriptions do
     |> Enum.uniq()
     |> Enum.sort()
   end
+
+  # The worked example types a real API name: a model shown `specs.petstore`
+  # when no petstore is registered tends to type it anyway.
+  defp example_name([{name, _entry} | _]), do: name
+  defp example_name([]), do: "petstore"
 
   defp api_line({name, entry}) do
     title = entry.cache.title || name

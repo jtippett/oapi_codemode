@@ -8,9 +8,12 @@ Drop in one or more OpenAPI specs and get two tools for your agent's tool
 loop:
 
 - **`search_apis`** — the LLM writes JS that filters each spec's slim
-  operation index as plain data (`specs.<name>` is an array of `{id, method,
-  path, summary, tags, params}`) inside a sandbox. No network access; it's
-  just exploring the shape of the API surface.
+  operation index as plain data (`specs.<name>.operations` is an array of
+  `{id, method, path, summary, tags, params}`) inside a sandbox, then calls
+  `specs.<name>.describe(id | [ids])` for the schemas of the few operations
+  it picked — a metered host round trip into the spec store, no whole
+  document anywhere. No network access; it's just exploring the shape of the
+  API surface.
 - **`execute_api_code`** — the LLM writes JS that calls
   `apis.<name>.request({...})`. Each call is intercepted at the sandbox
   boundary and handled entirely in Elixir: matched against the spec,

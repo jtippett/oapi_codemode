@@ -46,6 +46,23 @@ defmodule OapiCodemode.Proxy.Matcher do
   # fewer {:param, _} segments wins (a literal beats a template of the same
   # shape); tie-break on the position of the first param — later wins,
   # i.e. the route with the longer literal prefix.
+  @doc """
+  The ids of the #{@max_suggestions} operations whose ids are nearest
+  `op_id` by Jaro distance, nearest first.
+
+  `search_apis`' `describe` names these when handed an id the index does not
+  hold: an unknown id is usually a near miss (a typo, a `_` for a `-`, the
+  wrong casing) the model can fix without another search round trip. Ties
+  keep index order, so the suggestions are deterministic for a given index.
+  """
+  @spec nearest_ids([candidate()], String.t()) :: [String.t()]
+  def nearest_ids(operations, op_id) do
+    operations
+    |> Enum.sort_by(&(-String.jaro_distance(op_id, &1.id)))
+    |> Enum.take(@max_suggestions)
+    |> Enum.map(& &1.id)
+  end
+
   defp specificity(op) do
     param_count = Enum.count(op.segments, &match?({:param, _}, &1))
 

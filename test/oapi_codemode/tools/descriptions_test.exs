@@ -3,6 +3,12 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
   alias OapiCodemode.Tools.Descriptions
   alias OapiCodemode.{ApiConfig, Fixtures, Operation, Registry, StoreFixtures}
 
+  defmodule NoneResolver do
+    @behaviour OapiCodemode.Credentials
+    @impl true
+    def resolve(_, _, _, _), do: {:ok, :none}
+  end
+
   setup do
     reg = start_supervised!({Registry, name: nil})
     spec = StoreFixtures.store(Fixtures.clean_3_1())
@@ -15,18 +21,62 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
     %{reg: reg, spec: spec}
   end
 
-  test "search description lists APIs, tags, spec shape types, and examples", %{reg: reg} do
+  test "search description lists APIs, tags, both shapes' types, and examples", %{reg: reg} do
     desc = Descriptions.search(Registry.list(reg))
     assert desc =~ "petstore"
     assert desc =~ "Petstore"
     # tag vocabulary
     assert desc =~ "pets"
-    # index-shape TS declarations
+    # index-shape and described-shape TS declarations
     assert desc =~ "interface Operation {"
-    assert desc =~ "declare const specs: Record<string, Operation[]>;"
+    assert desc =~ "interface Described {"
+    assert desc =~ "operations: Operation[];"
+    assert desc =~ "describe(ids: string | string[]): Promise<Described | Described[]>;"
     assert desc =~ "specs.petstore —"
-    # worked example
+    # worked examples: filter the index, then describe what survived
     assert desc =~ "Object.entries"
+    assert desc =~ "specs.petstore.describe(ids)"
+  end
+
+  # The description IS the documentation: budgets the model is not told about
+  # arrive as errors it cannot anticipate, and a second copy of the numbers
+  # would drift from the ones `Tools` enforces.
+  test "search description states describe's real budgets", %{reg: reg} do
+    desc = Descriptions.search(Registry.list(reg))
+    limits = OapiCodemode.Tools.describe_limits()
+
+    assert desc =~ "at most #{limits.max_ids} ids per call"
+    assert desc =~ "#{div(limits.max_bytes, 1024)} KB"
+    assert desc =~ "describe budget exhausted"
+    assert desc =~ "each id costs one call against this run's call limit"
+    # the markers a resolved schema can carry
+    assert desc =~ "$circular"
+    assert desc =~ "$unresolved"
+    assert desc =~ "$truncated"
+  end
+
+  # A worked example that does not run teaches the model a shape that fails.
+  # This runs the second example — the one that exercises both halves of the
+  # contract, the index and the describe round trip — through a real sandbox.
+  @tag :safe_js
+  test "the search description's describe example actually executes", %{reg: reg} do
+    desc = Descriptions.search(Registry.list(reg))
+
+    [_, example] = String.split(desc, "// Then get the full detail of the few you picked\n")
+
+    tools =
+      OapiCodemode.tools(
+        registry: reg,
+        executor: OapiCodemode.Executor.SafeJS,
+        resolver: NoneResolver
+      )
+
+    search = Enum.find(tools, &(&1.name == "search_apis"))
+
+    assert {:ok, json} = search.handler.(%{"code" => example}, %{})
+
+    assert [%{"id" => "createPet", "body" => body, "params" => []}] = Jason.decode!(json)
+    assert body["schema"]["required"] == ["name", "species"]
   end
 
   test "execute description documents request options, response shape, and context globals", %{

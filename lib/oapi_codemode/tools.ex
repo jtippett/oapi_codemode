@@ -10,8 +10,10 @@ defmodule OapiCodemode.Tools do
     * `:resolver` (required) — module implementing OapiCodemode.Credentials
     * `:policy` — :read_only (default) or :all
     * `:max_result_tokens` — default 6000
-    * `:max_calls` — max intercepted `request()` calls per execute run,
-      default 100; `:infinity` disables. Calls beyond the limit return an
+    * `:max_calls` — max host calls per run, default 100; `:infinity`
+      disables. In an execute run that is intercepted `request()` calls; in
+      a search run, `specs.<api>.describe()` — one charge per id, so an
+      array of five ids costs five. Calls beyond the limit return an
       error payload to the sandbox; only the first refusal is logged, so
       the call log stays bounded even under an executor whose timeout is
       compute-only (ele P1; see `Executor.SafeJS`)
@@ -72,8 +74,17 @@ defmodule OapiCodemode.Tools do
 
   require Logger
 
-  alias OapiCodemode.{Proxy, Registry}
+  alias OapiCodemode.{Proxy, Registry, Resolve}
+  alias OapiCodemode.Proxy.Matcher
   alias OapiCodemode.Tools.{Descriptions, Result}
+
+  # Design §2, the `describe` budgets. Per invocation, a cap on how many ids
+  # one round trip may name: batching is the point, but a batch of hundreds
+  # is a model asking for the whole document back a slower way. Per run, a
+  # ceiling on resolved bytes, which is what actually protects the context
+  # window — `:max_calls` bounds the number of reads, not their size.
+  @describe_max_ids 10
+  @describe_max_bytes 512 * 1024
 
   @code_schema %{
     "type" => "object",
@@ -82,6 +93,16 @@ defmodule OapiCodemode.Tools do
     },
     "required" => ["code"]
   }
+
+  @doc """
+  The budgets a search run's `specs.<api>.describe()` is held to: the most
+  ids one call may name, and the resolved bytes one run may spend in total.
+
+  Public so `OapiCodemode.Tools.Descriptions` can state the numbers the
+  callback actually enforces instead of a second copy of them.
+  """
+  @spec describe_limits() :: %{max_ids: pos_integer(), max_bytes: pos_integer()}
+  def describe_limits, do: %{max_ids: @describe_max_ids, max_bytes: @describe_max_bytes}
 
   @doc """
   Build the `search_apis` and `execute_api_code` tool definitions.
@@ -158,14 +179,27 @@ defmodule OapiCodemode.Tools do
   end
 
   defp search(%{"code" => code}, host_ctx, opts) when is_binary(code) do
-    metas =
-      opts |> Keyword.fetch!(:registry) |> Registry.sandbox_meta() |> allowed(host_ctx)
+    registry = Keyword.fetch!(opts, :registry)
+    metas = registry |> Registry.sandbox_meta() |> allowed(host_ctx)
+    names = Enum.map(metas, fn {name, _} -> name end)
 
-    globals = %{"__oapi_specs_json" => specs_json(metas)}
+    # Design §2: a search run is metered like an execute run — `describe`
+    # charges the same ledger, so `:max_calls` bounds store reads here too.
+    # Unlinked and stopped in an `after`, for the reasons in `execute/3`.
+    {:ok, ledger} = Agent.start(&new_ledger/0)
 
-    case run_sandbox(opts, wrap_with_specs(code), %{globals: globals, callbacks: %{}}) do
-      {:ok, %{value: value}} -> Result.encode(value, max_tokens(opts))
-      {:error, reason} -> {:error, elem(normalize_error(reason), 0)}
+    try do
+      env = %{
+        globals: %{"__oapi_specs_json" => specs_json(metas)},
+        callbacks: %{describe: describe_callback(registry, names, opts, ledger)}
+      }
+
+      case run_sandbox(opts, wrap_with_specs(code, names), env) do
+        {:ok, %{value: value}} -> Result.encode(value, max_tokens(opts))
+        {:error, reason} -> {:error, elem(normalize_error(reason), 0)}
+      end
+    after
+      safe_stop(ledger)
     end
   end
 
@@ -192,13 +226,34 @@ defmodule OapiCodemode.Tools do
   # sync-arrow return values through unchanged. `specs` is a lexical const
   # the nested arrow closes over — no globalThis, which zapcode forbids in
   # its sandbox.
-  defp wrap_with_specs(code) do
+  #
+  # Design §2's shape: `specs.<api>` is `{operations, describe}` — data and
+  # the one host round trip that can enrich it, side by side. The parsed
+  # index is spliced into a fresh object literal rather than having `describe`
+  # assigned onto the array it parsed to, because a parsed value is not
+  # necessarily writable (zapcode's VM refuses the assignment outright), and
+  # `{operations: [...], describe: fn}` reads better in model-written JS than
+  # a function hanging off an array anyway. Each entry closes over its own
+  # JSON-encoded name — the same protection against an exotic API name as the
+  # executors' `apis` literal.
+  defp wrap_with_specs(code, names) do
     """
     async () => {
-      const specs = JSON.parse(__oapi_specs_json);
+      const __oapi_index = JSON.parse(__oapi_specs_json);
+      const specs = #{specs_literal(names)};
       return await (#{code})();
     }
     """
+  end
+
+  defp specs_literal([]), do: "{}"
+  defp specs_literal(names), do: "{ " <> Enum.map_join(names, ", ", &spec_entry/1) <> " }"
+
+  defp spec_entry(name) do
+    key = Jason.encode!(name)
+
+    "#{key}: { operations: __oapi_index[#{key}], " <>
+      "describe: (ids) => host.describe(#{key}, ids) }"
   end
 
   # Design §5 step 3: optional per-call API allowlist from host context
@@ -223,17 +278,143 @@ defmodule OapiCodemode.Tools do
     end
   end
 
+  # Design §2: `specs.<api>.describe(id | [ids])`, the one host-backed
+  # function a search run gets. Every refusal is *data* the model can read
+  # and act on — a wrong id, a batch too big, a budget spent — never a
+  # raised error, since the run's other work is still worth returning.
+  defp describe_callback(registry, names, opts, ledger) do
+    max_calls = max_calls(opts)
+
+    fn
+      [api_name, ids] ->
+        describe(registry, names, api_name, ids, max_calls, ledger)
+
+      # M4 sibling: a shape mistake the model can fix.
+      _args ->
+        %{"error" => "describe() expects an operation id or an array of ids"}
+    end
+  end
+
+  # The allowlist guarantee is enforced here, before any store read, exactly
+  # as `dispatch/5` enforces it for `request`: the globals filtering only
+  # keeps the model from being shown APIs it cannot reach, so an api name the
+  # guest writes out itself must be checked again.
+  defp describe(registry, names, api_name, ids, max_calls, ledger) do
+    with :ok <- permit(registry, names, api_name),
+         {:ok, entry} <- Registry.lookup(registry, api_name) do
+      describe_ids(entry, ids, max_calls, ledger)
+    else
+      {:error, reason} -> %{"error" => permit_error(reason, api_name, names)}
+    end
+  end
+
+  defp describe_ids(entry, id, max_calls, ledger) when is_binary(id),
+    do: describe_one(entry, id, max_calls, ledger)
+
+  defp describe_ids(entry, ids, max_calls, ledger) when is_list(ids) do
+    if length(ids) > @describe_max_ids do
+      %{
+        "error" =>
+          "describe() takes at most #{@describe_max_ids} ids per call, got #{length(ids)}. " <>
+            "Describe the ones you need most, in batches."
+      }
+    else
+      Enum.map(ids, &describe_one(entry, &1, max_calls, ledger))
+    end
+  end
+
+  defp describe_ids(_entry, _ids, _max_calls, _ledger),
+    do: %{"error" => "describe() expects an operation id or an array of ids"}
+
+  defp describe_one(entry, id, max_calls, ledger) when is_binary(id) do
+    with :ok <- charge_call(ledger, max_calls, id),
+         {:ok, budget} <- claim_bytes(ledger, id),
+         :ok <- known_id(entry, id) do
+      resolve_for_describe(entry, id, budget, ledger)
+    else
+      {:refused, payload} -> payload
+    end
+  end
+
+  defp describe_one(_entry, id, _max_calls, _ledger),
+    do: %{"error" => "describe() ids must be strings, got: #{inspect(id)}"}
+
+  # Design §2: each id is one call against the run's `:max_calls`, arrays
+  # charged per element. Same reservation `request` makes, so a search run
+  # cannot read the store an unbounded number of times under an executor
+  # whose timeout is compute-only (ele P1). A search run has no call log, so
+  # a refusal is only ever the payload.
+  defp charge_call(ledger, max_calls, id) do
+    case reserve_call(ledger, max_calls) do
+      :dispatch -> :ok
+      _refused -> {:refused, describe_error(id, limit_message(max_calls))}
+    end
+  end
+
+  defp known_id(entry, id) do
+    if Enum.any?(entry.cache.summaries, &(&1.id == id)) do
+      :ok
+    else
+      nearest = Matcher.nearest_ids(entry.cache.summaries, id)
+
+      {:refused,
+       describe_error(
+         id,
+         "unknown operation id. Nearest ids: #{name_list(nearest)}"
+       )}
+    end
+  end
+
+  defp resolve_for_describe(entry, id, budget, ledger) do
+    case Resolve.operation(entry.store, entry.ref, id, for: :describe, max_bytes: budget) do
+      {:ok, resolved} ->
+        payload = describe_payload(resolved)
+        spend(ledger, encoded_size(payload))
+        payload
+
+      # The index says this operation exists, so a read that fails is our
+      # storage, not the document: fixed message to the sandbox, detail to
+      # the host log — the proxy's `:resolve` phase behaviour.
+      {:error, reason} ->
+        Logger.error("oapi_codemode: describing #{id} failed: #{inspect(reason)}")
+        describe_error(id, "operation could not be read from the spec")
+    end
+  end
+
+  # What `describe` is for: the schemas the slim index leaves out. `segments`
+  # and `param_index` are deliberately absent — the first is the matcher's
+  # internal shape (and not JSON), the second is what the index already
+  # carries.
+  defp describe_payload(op) do
+    %{
+      "id" => op.id,
+      "method" => op.method,
+      "path" => op.path,
+      "summary" => op.summary,
+      "description" => op.description,
+      "tags" => op.tags,
+      "deprecated" => op.deprecated,
+      "parameters" => op.parameters,
+      "requestBody" => op.request_body,
+      "responses" => op.responses,
+      "security" => op.security
+    }
+  end
+
+  defp describe_error(id, message), do: %{"id" => id, "error" => message}
+
+  defp encoded_size(payload), do: payload |> Jason.encode_to_iodata!() |> IO.iodata_length()
+
   defp execute(%{"code" => code}, host_ctx, opts) when is_binary(code) do
     registry = Keyword.fetch!(opts, :registry)
     metas = registry |> Registry.sandbox_meta() |> allowed(host_ctx)
 
     # I1: unlinked, so a late Agent crash can't propagate into the host's
     # caller process, and stopped in an `after` so no execute path — raise,
-    # error, timeout — can leak it. State is {reserved_count, entries}:
-    # slots are reserved before dispatch so concurrent callbacks (an
-    # executor that dispatches them in parallel Tasks, as Deno does)
-    # cannot race past :max_calls.
-    {:ok, calls} = Agent.start(fn -> {0, []} end)
+    # error, timeout — can leak it. Slots are reserved before dispatch so
+    # concurrent callbacks (an executor that dispatches them in parallel
+    # Tasks, as Deno does) cannot race past :max_calls.
+    {:ok, calls} = Agent.start(&new_ledger/0)
 
     try do
       do_execute(code, host_ctx, opts, registry, metas, calls)
@@ -365,20 +546,20 @@ defmodule OapiCodemode.Tools do
          {:ok, resp} <- Proxy.request(entry, api_name, req_opts, ctx) do
       {%{"status" => resp.status, "headers" => resp.headers, "body" => resp.body}, resp.status}
     else
-      {:error, :unknown_api} ->
-        {%{"error" => "unknown API #{inspect(api_name)}. Registered: #{name_list(names)}"},
-         :error}
-
-      {:error, :not_permitted} ->
-        {%{
-           "error" =>
-             "API #{inspect(api_name)} is not permitted for this call. " <>
-               "Permitted: #{name_list(names)}"
-         }, :error}
-
       {:error, %{phase: phase, message: message}} ->
         {%{"error" => "[#{phase}] #{message}"}, :error}
+
+      {:error, reason} ->
+        {%{"error" => permit_error(reason, api_name, names)}, :error}
     end
+  end
+
+  defp permit_error(:unknown_api, api_name, names),
+    do: "unknown API #{inspect(api_name)}. Registered: #{name_list(names)}"
+
+  defp permit_error(:not_permitted, api_name, names) do
+    "API #{inspect(api_name)} is not permitted for this call. " <>
+      "Permitted: #{name_list(names)}"
   end
 
   # Design §5 step 3: the allowlist guarantee is enforced here, at the
@@ -399,26 +580,52 @@ defmodule OapiCodemode.Tools do
 
   defp max_calls(opts), do: Keyword.get(opts, :max_calls, 100)
 
+  # The run ledger: `reserved` meters callbacks against `:max_calls`,
+  # `entries` is the execute call log, `spent` the bytes `describe` has
+  # resolved. One Agent per run, whichever tool it is.
+  defp new_ledger, do: %{reserved: 0, entries: [], spent: 0}
+
   defp reserve_call(_agent, :infinity), do: :dispatch
 
   defp reserve_call(agent, max) do
-    Agent.get_and_update(agent, fn {reserved, entries} ->
+    Agent.get_and_update(agent, fn %{reserved: reserved} = ledger ->
       cond do
-        reserved < max -> {:dispatch, {reserved + 1, entries}}
-        reserved == max -> {:record_refusal, {reserved + 1, entries}}
-        true -> {:drop, {reserved, entries}}
+        reserved < max -> {:dispatch, %{ledger | reserved: reserved + 1}}
+        reserved == max -> {:record_refusal, %{ledger | reserved: reserved + 1}}
+        true -> {:drop, ledger}
       end
     end)
   catch
     :exit, _ -> :drop
   end
 
-  defp limit_error(max) do
-    %{
-      "error" =>
-        "call limit reached: this run has used all #{max} API calls it is " <>
-          "allowed. Finish with the data you already have."
-    }
+  # Read-then-charge: a resolved operation's size isn't known until the store
+  # answers, so `describe` claims the remaining budget as its `:max_bytes`
+  # ceiling and charges what it actually got. Under an executor that
+  # dispatches callbacks concurrently, that means two calls can each be
+  # granted the same remaining budget and overshoot together — bounded by
+  # `@describe_max_bytes` per in-flight call, which is the trade for not
+  # serialising every read behind a lock.
+  defp claim_bytes(agent, id) do
+    case Agent.get(agent, & &1.spent) do
+      spent when spent < @describe_max_bytes -> {:ok, @describe_max_bytes - spent}
+      _ -> {:refused, describe_error(id, "describe budget exhausted")}
+    end
+  catch
+    :exit, _ -> {:refused, describe_error(id, "describe budget exhausted")}
+  end
+
+  defp spend(agent, bytes) do
+    Agent.update(agent, fn ledger -> %{ledger | spent: ledger.spent + bytes} end)
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp limit_error(max), do: %{"error" => limit_message(max)}
+
+  defp limit_message(max) do
+    "call limit reached: this run has used all #{max} API calls it is " <>
+      "allowed. Finish with the data you already have."
   end
 
   # I1: the executor is expected to cancel outstanding callback work when a
@@ -429,18 +636,20 @@ defmodule OapiCodemode.Tools do
   # "in_flight" placeholder in place; the envelope therefore lists calls
   # in dispatch-start order.
   defp record(agent, ref, entry) do
-    Agent.update(agent, fn {reserved, entries} -> {reserved, [{ref, entry} | entries]} end)
+    Agent.update(agent, fn ledger -> %{ledger | entries: [{ref, entry} | ledger.entries]} end)
   catch
     :exit, _ -> :ok
   end
 
   defp finalize(agent, ref, entry) do
-    Agent.update(agent, fn {reserved, entries} ->
-      {reserved,
-       Enum.map(entries, fn
-         {^ref, _placeholder} -> {ref, entry}
-         other -> other
-       end)}
+    Agent.update(agent, fn ledger ->
+      entries =
+        Enum.map(ledger.entries, fn
+          {^ref, _placeholder} -> {ref, entry}
+          other -> other
+        end)
+
+      %{ledger | entries: entries}
     end)
   catch
     :exit, _ -> :ok
@@ -533,7 +742,7 @@ defmodule OapiCodemode.Tools do
   end
 
   defp safe_get(agent) do
-    Agent.get(agent, fn {_reserved, entries} ->
+    Agent.get(agent, fn %{entries: entries} ->
       entries |> Enum.reverse() |> Enum.map(fn {_ref, entry} -> entry end)
     end)
   catch

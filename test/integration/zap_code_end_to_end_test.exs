@@ -54,7 +54,7 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
           "code" => """
           async () => {
             const hits = [];
-            for (const op of specs.petstore) {
+            for (const op of specs.petstore.operations) {
               if (op.method === "get" && op.tags && op.tags.includes("pets")) {
                 const path = op.path;
                 const summary = op.summary;
@@ -117,7 +117,7 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
           "code" => """
           async () => {
             const hits = [];
-            for (const { path, method, tags, summary } of specs.petstore) {
+            for (const { path, method, tags, summary } of specs.petstore.operations) {
               if (method === "get" && tags?.includes("pets")) {
                 hits.push({ path, summary });
               }
@@ -133,6 +133,30 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
              Jason.decode!(found),
              &(&1["path"] == "/pets" and &1["summary"] == "List all pets")
            )
+  end
+
+  # `describe` is why `specs.<api>` is `{operations, describe}` rather than
+  # the index array with a function bolted on: this VM refuses to set a
+  # property on a JSON.parse'd value at all.
+  test "search describes an operation it found in the index", %{opts: opts} do
+    [search, _execute] = OapiCodemode.tools(opts) |> Enum.sort_by(& &1.name, :desc)
+
+    {:ok, found} =
+      search.handler.(
+        %{
+          "code" => """
+          async () => {
+            const full = await specs.petstore.describe("createPet");
+            const body = full.requestBody;
+            const schema = body.schema;
+            return { id: full.id, required: schema.required };
+          }
+          """
+        },
+        %{}
+      )
+
+    assert Jason.decode!(found) == %{"id" => "createPet", "required" => ["name", "species"]}
   end
 
   # The shape that was hard-blocked before engine eaa546a: the second
@@ -253,7 +277,7 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
     code = """
     async () => {
       const hits = [];
-      const ops = specs.x_api;
+      const ops = specs.x_api.operations;
       for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         const path = op.path;

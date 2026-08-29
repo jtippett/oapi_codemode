@@ -1,7 +1,9 @@
 defmodule OapiCodemode.ToolsTest do
   use ExUnit.Case, async: true
-  alias OapiCodemode.{Tools, Registry, ApiConfig, Fixtures, StoreFixtures}
+  import ExUnit.CaptureLog
+  alias OapiCodemode.{Tools, Registry, ApiConfig, Fixtures, Operation, StoreFixtures}
   alias OapiCodemode.Executor.Mock
+  alias OapiCodemode.StoreDoubles.{Counting, Faulty}
 
   defmodule NoneResolver do
     @behaviour OapiCodemode.Credentials
@@ -77,9 +79,9 @@ defmodule OapiCodemode.ToolsTest do
     assert received[:limits] == %{max_memory: 256_000_000}
   end
 
-  test "search sandbox gets no callbacks", %{opts: opts} do
+  test "search sandbox gets describe and nothing else — never request", %{opts: opts} do
     Mock.set_response(fn _code, env ->
-      assert env.callbacks == %{}
+      assert Map.keys(env.callbacks) == [:describe]
       {:ok, %{value: nil, logs: []}}
     end)
 
@@ -625,8 +627,8 @@ defmodule OapiCodemode.ToolsTest do
   # I3: search hands the specs to the sandbox as one pre-encoded JSON string
   # (cached per registration in the Registry) parsed guest-side — measured 3x
   # cheaper than term conversion for a multi-MB spec — and wraps the model's
-  # arrow so `specs` is in place before it runs. The model-visible contract
-  # (`specs.<name>`) is unchanged.
+  # arrow so `specs` is in place before it runs, each api bound to the
+  # model-visible `{operations, describe}` pair.
   describe "search specs JSON handoff (I3)" do
     test "globals carry the encoded specs; the wrapper defines `specs` around the model's code",
          %{opts: opts} do
@@ -637,6 +639,8 @@ defmodule OapiCodemode.ToolsTest do
                  Jason.decode!(env.globals["__oapi_specs_json"])
 
         assert code =~ "JSON.parse"
+        assert code =~ ~s|"petstore": { operations: __oapi_index["petstore"]|
+        assert code =~ ~s|describe: (ids) => host.describe("petstore", ids)|
         assert code =~ "Object.keys(specs)"
         {:ok, %{value: nil, logs: []}}
       end)
@@ -1065,6 +1069,250 @@ defmodule OapiCodemode.ToolsTest do
     test "raises when the two names collide via explicit search_tool_name", %{opts: opts} do
       bad_opts = Keyword.put(opts, :search_tool_name, "execute_api_code")
       assert_raise ArgumentError, ~r/must differ/, fn -> Tools.definitions(bad_opts) end
+    end
+  end
+
+  # Design §2: search's one host round trip. The index is deliberately
+  # schema-free, so `specs.<api>.describe(id | [ids])` is how the model gets
+  # the schemas for the few operations it actually cares about — metered, so
+  # "describe everything" cannot quietly become the whole document again.
+  describe "search describe callback" do
+    test "one id resolves that operation's schemas, responses included", %{opts: opts} do
+      op = describe_result(opts, "petstore", "createPet")
+
+      assert op["id"] == "createPet"
+      assert op["method"] == "post"
+      assert op["path"] == "/pets"
+      assert op["summary"] == "Create a pet"
+      assert op["requestBody"]["required"] == true
+      # The $ref'd Pet schema, followed at read time.
+      assert op["requestBody"]["schema"]["properties"]["species"]["enum"] == [
+               "dog",
+               "cat",
+               "bird"
+             ]
+
+      assert Map.keys(op["responses"]) == ["201"]
+      # Internal shapes the model has no use for stay behind.
+      refute Map.has_key?(op, "segments")
+      refute Map.has_key?(op, "param_index")
+    end
+
+    test "parameters arrive with their schemas, which the index lacks", %{opts: opts} do
+      op = describe_result(opts, "petstore", "getPet")
+
+      assert [%{"name" => "petId", "in" => "path", "schema" => %{"type" => "string"}}] =
+               op["parameters"]
+    end
+
+    test "an array of ids answers in input order", %{opts: opts} do
+      assert [%{"id" => "deletePet"}, %{"id" => "listPets"}] =
+               describe_result(opts, "petstore", ["deletePet", "listPets"])
+    end
+
+    # Design §2: each id is one call against the run's :max_calls — arrays
+    # charged per element, so a batch cannot buy reads a loop could not.
+    test "each id charges one call against max_calls", %{opts: opts} do
+      opts = Keyword.put(opts, :max_calls, 2)
+
+      assert [first, second, third] =
+               describe_result(opts, "petstore", ["listPets", "getPet", "createPet"])
+
+      assert first["id"] == "listPets"
+      assert second["id"] == "getPet"
+      assert third == %{"id" => "createPet", "error" => limit_message(2)}
+    end
+
+    test "the charge is shared across describe calls, not reset per call", %{opts: opts} do
+      opts = Keyword.put(opts, :max_calls, 1)
+
+      Mock.set_response(fn _code, env ->
+        first = env.callbacks.describe.(["petstore", "listPets"])
+        second = env.callbacks.describe.(["petstore", "getPet"])
+        {:ok, %{value: [first["id"], second["error"]], logs: []}}
+      end)
+
+      assert ["listPets", message] = run_search(opts, %{})
+      assert message == limit_message(1)
+    end
+
+    # A batch of hundreds is the model asking for the whole document back a
+    # slower way: refused whole, before anything is charged or read.
+    test "more than ten ids in one call is refused before any store read", %{reg: reg, opts: opts} do
+      {{_ETS, table}, ref} = petstore_spec()
+      counting = Counting.new(table)
+      :ok = Registry.register(reg, "counted", {counting, ref}, %ApiConfig{})
+
+      result = describe_result(opts, "counted", List.duplicate("listPets", 11))
+
+      assert result["error"] =~ "at most 10 ids per call, got 11"
+      assert Counting.calls(counting) == []
+    end
+
+    # :max_calls bounds how MANY reads a run makes, not how big they are, so
+    # the thing that actually protects the context window is a byte ceiling.
+    test "resolved bytes are capped cumulatively across the run", %{reg: reg, opts: opts} do
+      big = %Operation{
+        id: "bigOp",
+        method: "get",
+        path: "/big",
+        segments: ["big"],
+        responses: %{"200" => %{"description" => String.duplicate("x", 600_000)}}
+      }
+
+      :ok =
+        Registry.register(reg, "big", StoreFixtures.store_of([big]), %ApiConfig{
+          base_url: "https://big.example.com"
+        })
+
+      Mock.set_response(fn _code, env ->
+        first = env.callbacks.describe.(["big", "bigOp"])
+        second = env.callbacks.describe.(["big", "bigOp"])
+        {:ok, %{value: [first["id"], second], logs: []}}
+      end)
+
+      assert ["bigOp", second] = run_search(opts, %{})
+      assert second == %{"id" => "bigOp", "error" => "describe budget exhausted"}
+    end
+
+    # Design §5 step 3: filtering the globals only hides an API from the
+    # model; the guarantee is that naming one it may not see buys nothing.
+    test "an API outside the allowlist is refused, with no store read", %{reg: reg, opts: opts} do
+      {{_ETS, table}, ref} = petstore_spec()
+      counting = Counting.new(table)
+      :ok = Registry.register(reg, "counted", {counting, ref}, %ApiConfig{})
+
+      result =
+        describe_result(opts, "counted", "listPets", %{api_allowlist: ["petstore"]})
+
+      assert result["error"] =~ "not permitted"
+      assert result["error"] =~ "petstore"
+      assert Counting.calls(counting) == []
+    end
+
+    test "an unknown API is a distinct, fixable error", %{opts: opts} do
+      result = describe_result(opts, "nope", "listPets")
+      assert result["error"] =~ ~s(unknown API "nope")
+      assert result["error"] =~ "petstore"
+    end
+
+    # An unknown id is usually a near miss — a typo, wrong casing, a `_` for
+    # a `-`. Naming the nearest ids saves a whole search round trip.
+    test "an unknown id names the nearest ids", %{opts: opts} do
+      result = describe_result(opts, "petstore", "getPets")
+
+      assert result["id"] == "getPets"
+      assert result["error"] =~ "unknown operation id"
+      assert result["error"] =~ "getPet"
+    end
+
+    test "a non-string id says so rather than crashing the run", %{opts: opts} do
+      assert [%{"id" => "listPets"}, %{"error" => message}] =
+               describe_result(opts, "petstore", ["listPets", true])
+
+      assert message =~ "must be strings"
+    end
+
+    test "a shape describe() cannot make sense of is an error the model can fix", %{opts: opts} do
+      Mock.set_response(fn _code, env ->
+        {:ok, %{value: env.callbacks.describe.(["petstore"]), logs: []}}
+      end)
+
+      assert %{"error" => message} = run_search(opts, %{})
+      assert message =~ "an operation id or an array of ids"
+    end
+
+    # Mirrors the proxy's :resolve phase: our storage failing is not the
+    # model's business, and the reason may name our internals.
+    test "a store failure is a fixed message; the reason is logged", %{reg: reg, opts: opts} do
+      {{_ETS, table}, ref} = petstore_spec()
+      reason = {:pool_dead, "postgres://root:hunter2@db.internal/gentility"}
+      faulty = Faulty.new(table, operation: fn _real -> {:error, reason} end)
+      :ok = Registry.register(reg, "faulty", {faulty, ref}, %ApiConfig{})
+
+      log =
+        capture_log(fn ->
+          result = describe_result(opts, "faulty", "listPets")
+
+          assert result == %{
+                   "id" => "listPets",
+                   "error" => "operation could not be read from the spec"
+                 }
+        end)
+
+      assert log =~ "describing listPets failed"
+      assert log =~ "hunter2"
+    end
+
+    # ele P1: SafeJS's :timeout is compute-only, so a run parked in a host
+    # callback is only stopped by the wall clock. Search must surface that as
+    # a tool error rather than hang.
+    @tag :safe_js
+    test "a wall-clock kill lands mid-describe", %{reg: reg, opts: opts} do
+      {{_ETS, table}, ref} = petstore_spec()
+
+      slow =
+        Faulty.new(table,
+          operation: fn real ->
+            Process.sleep(2_000)
+            real
+          end
+        )
+
+      :ok = Registry.register(reg, "slow", {slow, ref}, %ApiConfig{})
+
+      opts =
+        opts
+        |> Keyword.merge(
+          executor: OapiCodemode.Executor.SafeJS,
+          executor_opts: [wall_clock_ms: 200]
+        )
+
+      search = Tools.definitions(opts) |> Enum.find(&(&1.name == "search_apis"))
+
+      assert {:error, message} =
+               search.handler.(
+                 %{"code" => ~s|async () => await specs.slow.describe("listPets")|},
+                 %{}
+               )
+
+      assert message =~ "wall-clock budget"
+    end
+
+    @tag :safe_js
+    test "describe is callable from real sandbox JS", %{opts: opts} do
+      opts = Keyword.put(opts, :executor, OapiCodemode.Executor.SafeJS)
+      search = Tools.definitions(opts) |> Enum.find(&(&1.name == "search_apis"))
+
+      code = """
+      async () => {
+        const hit = specs.petstore.operations.find(op => op.id === "createPet");
+        const full = await specs.petstore.describe(hit.id);
+        return { id: full.id, required: full.requestBody.schema.required };
+      }
+      """
+
+      assert {:ok, json} = search.handler.(%{"code" => code}, %{})
+      assert Jason.decode!(json) == %{"id" => "createPet", "required" => ["name", "species"]}
+    end
+
+    defp describe_result(opts, api, ids, host_ctx \\ %{}) do
+      Mock.set_response(fn _code, env ->
+        {:ok, %{value: env.callbacks.describe.([api, ids]), logs: []}}
+      end)
+
+      run_search(opts, host_ctx)
+    end
+
+    defp run_search(opts, host_ctx) do
+      search = Tools.definitions(opts) |> Enum.find(&(&1.name == "search_apis"))
+      {:ok, json} = search.handler.(%{"code" => "..."}, host_ctx)
+      Jason.decode!(json)
+    end
+
+    defp limit_message(max) do
+      "call limit reached: this run has used all #{max} API calls it is " <>
+        "allowed. Finish with the data you already have."
     end
   end
 

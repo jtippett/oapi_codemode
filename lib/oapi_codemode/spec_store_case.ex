@@ -90,7 +90,7 @@ defmodule OapiCodemode.SpecStoreCase do
                    "bearerAuth" => %{"type" => "http", "scheme" => "bearer"}
                  }
 
-          assert meta.operation_count == 3
+          assert meta.operation_count == 4
           assert meta.index_bytes == decomposed().projection.index_bytes
         end
 
@@ -103,8 +103,10 @@ defmodule OapiCodemode.SpecStoreCase do
 
           # Document order, not alphabetical and not whatever order the rows
           # come back in: the fixture's operations are `get /widgets`,
-          # `post /widgets`, `delete /widgets/{id}`, and `index/2` says so.
-          assert Enum.map(index, & &1.id) == ["listWidgets", "createWidget", "deleteWidget"]
+          # `post /widgets`, `put /widgets/{id}`, `delete /widgets/{id}`, and
+          # `index/2` says so.
+          assert Enum.map(index, & &1.id) ==
+                   ["listWidgets", "createWidget", "updateWidget", "deleteWidget"]
 
           summary = Enum.find(index, &(&1.id == "listWidgets"))
           assert summary.method == "get"
@@ -139,7 +141,23 @@ defmodule OapiCodemode.SpecStoreCase do
           assert op.method == "post"
           assert op.path == "/widgets"
           assert op.summary == "Create a widget"
+
+          # The whole `requestBody` node, as the document wrote it: a store
+          # neither resolves it nor picks a media type out of it. Both are
+          # read-time work (`OapiCodemode.Resolve`), and a store that did
+          # either would lose the ref for good.
           assert op.request_body == %{"$ref" => "#/components/requestBodies/WidgetBody"}
+
+          assert {:ok, %Operation{} = update} = SpecStore.operation(store, ref, "updateWidget")
+
+          assert update.request_body == %{
+                   "required" => true,
+                   "content" => %{
+                     "application/json" => %{
+                       "$ref" => "#/components/requestBodies/WidgetBody/content/application~1json"
+                     }
+                   }
+                 }
 
           assert {:ok, %Operation{} = list} = SpecStore.operation(store, ref, "listWidgets")
           assert list.parameters == [%{"$ref" => "#/components/parameters/Limit"}]
@@ -218,7 +236,7 @@ defmodule OapiCodemode.SpecStoreCase do
           assert {:ok, ^ref} = SpecStore.put(store, decomposed())
 
           assert {:ok, index} = SpecStore.index(store, ref)
-          assert length(index) == 3
+          assert length(index) == 4
         end
 
         test "the same document decomposed twice is one spec" do
@@ -247,9 +265,9 @@ defmodule OapiCodemode.SpecStoreCase do
 
           # One document's worth of data, not eight.
           assert {:ok, index} = SpecStore.index(store, ref)
-          assert length(index) == 3
+          assert length(index) == 4
           assert {:ok, meta} = SpecStore.meta(store, ref)
-          assert meta.operation_count == 3
+          assert meta.operation_count == 4
 
           assert {:ok, components} =
                    SpecStore.components(store, ref, [{"schemas", "Widget"}])
@@ -270,16 +288,16 @@ defmodule OapiCodemode.SpecStoreCase do
           # The new projection saw a different interpretation of the same
           # evidence...
           assert {:ok, new_meta} = SpecStore.meta(store, new_ref)
-          assert new_meta.operation_count == 2
+          assert new_meta.operation_count == 3
           assert {:error, :not_found} = SpecStore.operation(store, new_ref, "deleteWidget")
 
           # ...and the old one still reads exactly as it did, because a
           # registry built on it is still running.
           assert {:ok, old_meta} = SpecStore.meta(store, old_ref)
-          assert old_meta.operation_count == 3
+          assert old_meta.operation_count == 4
           assert {:ok, %Operation{}} = SpecStore.operation(store, old_ref, "deleteWidget")
           assert {:ok, old_index} = SpecStore.index(store, old_ref)
-          assert length(old_index) == 3
+          assert length(old_index) == 4
 
           assert {:ok, components} =
                    SpecStore.components(store, old_ref, [{"schemas", "Widget"}])
@@ -318,6 +336,25 @@ defmodule OapiCodemode.SpecStoreCase do
           # a large document is fine.
           assert {:ok, "object"} =
                    SpecStore.pointer(store, ref, "#/components/schemas/Widget/type", 8)
+        end
+
+        test ":infinity refuses nothing" do
+          store = store_fixture()
+          {:ok, ref} = SpecStore.put(store, decomposed())
+
+          # `Resolve` passes `:infinity` for an unbounded read rather than
+          # inventing a large number, so every store has to accept it — and
+          # return the target a finite budget would have refused.
+          assert {:error, :too_large} =
+                   SpecStore.pointer(store, ref, "#/components/schemas/Widget", 8)
+
+          assert {:ok, %{"type" => "object"}} =
+                   SpecStore.pointer(store, ref, "#/components/schemas/Widget", :infinity)
+
+          # Unbounded is not lenient about anything else: a pointer that names
+          # nothing still names nothing.
+          assert {:error, :not_found} =
+                   SpecStore.pointer(store, ref, "#/components/schemas/Nope", :infinity)
         end
 
         test "a pointer that names nothing is not_found" do
@@ -379,10 +416,12 @@ defmodule OapiCodemode.SpecStoreCase do
   The suite's fixture document, decomposed.
 
   Small but not simple: a referenced parameter (so `param_index` has to be
-  identity-resolved), a `requestBody` written as a Reference Object, refs
-  into `components` from a response, a document-level security requirement
-  and a resolved security scheme, an array to walk under `paths`, and one
-  operation carrying every coerced scalar field.
+  identity-resolved), a `requestBody` written as a Reference Object, a second
+  `requestBody` whose *media type object* is a Reference Object (the two
+  shapes a store has to keep verbatim rather than extract from), refs into
+  `components` from a response, a document-level security requirement and a
+  resolved security scheme, an array to walk under `paths`, and one operation
+  carrying every coerced scalar field.
   """
   @spec decomposed() :: OapiCodemode.Decomposed.t()
   def decomposed do
@@ -446,6 +485,23 @@ defmodule OapiCodemode.SpecStoreCase do
           }
         },
         "/widgets/{id}": {
+          "put": {
+            "operationId": "updateWidget",
+            "summary": "Replace a widget",
+            "tags": ["widgets"],
+            "parameters": [
+              { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "requestBody": {
+              "required": true,
+              "content": {
+                "application/json": {
+                  "$ref": "#/components/requestBodies/WidgetBody/content/application~1json"
+                }
+              }
+            },
+            "responses": { "200": { "description": "ok" } }
+          },
           "delete": {
             "operationId": "deleteWidget",
             "summary": "Delete a widget",

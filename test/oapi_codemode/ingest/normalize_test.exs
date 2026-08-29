@@ -39,8 +39,8 @@ defmodule OapiCodemode.Ingest.NormalizeTest do
   end
 
   describe "extract_body/1" do
-    # Public so read-time resolution reaches the same shape: `Resolve` follows
-    # a `$ref`'d requestBody to its component and calls this on the target,
+    # Public so read-time resolution reaches the same shape: `Resolve`
+    # resolves the stored `requestBody` node and calls this on the result,
     # instead of reimplementing the media-type choice.
     test "prefers a JSON media type and reports required and schema" do
       body = %{
@@ -58,17 +58,16 @@ defmodule OapiCodemode.Ingest.NormalizeTest do
              }
     end
 
-    test "resolving a referenced body by hand yields the inline body's shape" do
+    test "resolving a referenced body first yields the inline body's shape" do
       component = %{
         "required" => true,
         "content" => %{"application/json" => %{"schema" => %{"type" => "object"}}}
       }
 
-      # What decompose stores for a `$ref`'d body, and what a resolver must do
-      # with it to reach parity with an inline body.
-      assert Normalize.extract_body(%{"$ref" => "#/components/requestBodies/Thing"}) ==
-               %{"$ref" => "#/components/requestBodies/Thing"}
-
+      # The body a `$ref` resolves to, extracted: byte for byte what an inline
+      # body of the same content produces. That equality is why `Resolve`
+      # resolves and then calls this, rather than deciding either question
+      # itself.
       assert Normalize.extract_body(component) == %{
                "required" => true,
                "content_type" => "application/json",
@@ -80,6 +79,91 @@ defmodule OapiCodemode.Ingest.NormalizeTest do
       assert Normalize.extract_body(nil) == nil
       assert Normalize.extract_body("nope") == nil
       assert Normalize.extract_body(%{"content" => "nope"}) == nil
+
+      # A Reference Object is not a Request Body Object. Nothing hands this
+      # function one any more — decomposition stores the node verbatim and
+      # `Resolve` resolves before extracting — and a caller that got the
+      # order wrong should see no body rather than a `$ref` masquerading as
+      # one.
+      assert Normalize.extract_body(%{"$ref" => "#/components/requestBodies/Thing"}) == nil
+    end
+
+    # OpenAPI's `content` is keyed by media type, and a media type always
+    # holds a `/`. A key without one is the wreckage of a Reference Object
+    # standing where the map of media types belongs, and no `Content-Type`
+    # is invented from it.
+    test "a content map with no media-type key names no content type" do
+      for content <- [
+            # The document's own `"content": {"$ref": …}`, unresolved.
+            %{"$ref" => "#/components/requestBodies/Thing"},
+            # …resolved, to a Request Body Object.
+            %{"content" => %{"application/json" => %{"schema" => %{"type" => "object"}}}},
+            # …resolved, to a single Media Type Object.
+            %{"schema" => %{"type" => "object"}},
+            # …unresolvable.
+            %{"$unresolved" => "https://elsewhere.example.com/s.json#/Body"}
+          ] do
+        assert Normalize.extract_body(%{"required" => true, "content" => content}) ==
+                 %{"required" => true, "content_type" => nil, "schema" => nil}
+      end
+    end
+
+    test "a wildcard media type is still a media type" do
+      body = %{"content" => %{"*/*" => %{"schema" => %{"type" => "string"}}}}
+
+      assert Normalize.extract_body(body) == %{
+               "required" => false,
+               "content_type" => "*/*",
+               "schema" => %{"type" => "string"}
+             }
+    end
+  end
+
+  describe "operations/2's :request_body option" do
+    @body_spec %{
+      "openapi" => "3.1.0",
+      "paths" => %{
+        "/things" => %{
+          "post" => %{
+            "operationId" => "postThing",
+            "responses" => %{},
+            "requestBody" => %{
+              "required" => true,
+              "content" => %{
+                "application/json" => %{"schema" => %{"$ref" => "#/components/schemas/Thing"}}
+              }
+            }
+          }
+        }
+      }
+    }
+
+    test ":extract (the default) chooses the media type now" do
+      assert [op] = Normalize.operations(@body_spec)
+
+      assert op.request_body == %{
+               "required" => true,
+               "content_type" => "application/json",
+               "schema" => %{"$ref" => "#/components/schemas/Thing"}
+             }
+    end
+
+    test ":verbatim keeps the node the document wrote" do
+      assert [op] = Normalize.operations(@body_spec, request_body: :verbatim)
+      assert op.request_body == @body_spec["paths"]["/things"]["post"]["requestBody"]
+    end
+
+    test ":verbatim still drops a requestBody that is not an object" do
+      spec = put_in(@body_spec, ["paths", "/things", "post", "requestBody"], "nope")
+
+      assert [op] = Normalize.operations(spec, request_body: :verbatim)
+      assert op.request_body == nil
+    end
+
+    test "an unknown mode is refused" do
+      assert_raise ArgumentError, fn ->
+        Normalize.operations(@body_spec, request_body: :whatever)
+      end
     end
   end
 

@@ -598,11 +598,19 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
   end
 
   describe "payload refs stay lazy" do
-    test "request body and response schemas keep their $refs" do
+    # The whole `requestBody` node is stored as the document wrote it — the
+    # media type is chosen at read time, once, for every shape of body alike
+    # (`Normalize.operations/2`, `Resolve`).
+    test "the requestBody node is stored verbatim, refs and all" do
       decomposed = decompose!(Fixtures.clean_3_1())
       create = op(decomposed, "createPet")
 
-      assert create.request_body["schema"] == %{"$ref" => "#/components/schemas/Pet"}
+      assert create.request_body == %{
+               "required" => true,
+               "content" => %{
+                 "application/json" => %{"schema" => %{"$ref" => "#/components/schemas/Pet"}}
+               }
+             }
     end
 
     test "a requestBody that is itself a Reference Object is kept verbatim" do
@@ -639,7 +647,8 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
       decomposed = decompose!(Fixtures.dirty_3_0())
       create = op(decomposed, "post_nodes")
 
-      assert create.request_body["schema"] == %{"$ref" => "#/components/schemas/Node"}
+      assert get_in(create.request_body, ["content", "application/json", "schema"]) ==
+               %{"$ref" => "#/components/schemas/Node"}
 
       assert decomposed.components["schemas"]["Node"]["properties"]["parent"] == %{
                "$ref" => "#/components/schemas/Node"

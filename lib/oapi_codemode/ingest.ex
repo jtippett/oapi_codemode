@@ -92,12 +92,18 @@ defmodule OapiCodemode.Ingest do
   resolved here — Path Item `$ref`s, so every operation becomes a row;
   security-scheme references, because the proxy consumes schemes directly;
   and parameter references, identity-only (see `Normalize`). Refs that
-  describe payload shapes stay exactly as the document wrote them.
+  describe payload shapes stay exactly as the document wrote them, the
+  `requestBody` node included: `OapiCodemode.Resolve` resolves it and then
+  chooses its media type, so an inline body and a referenced one go through
+  one implementation rather than two.
   """
   @spec decompose(String.t()) :: {:ok, Decomposed.t()} | {:error, term()}
   def decompose(raw) when is_binary(raw) do
     with {:ok, parsed} <- Ingest.Parser.parse(raw),
-         operations = parsed |> resolve_path_items() |> Ingest.Normalize.operations(),
+         operations =
+           parsed
+           |> resolve_path_items()
+           |> Ingest.Normalize.operations(request_body: :verbatim),
          components = components(parsed),
          :ok <- check_node_sizes(operations, components) do
       canonical = canonical_json(parsed)

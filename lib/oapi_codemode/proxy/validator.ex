@@ -88,6 +88,14 @@ defmodule OapiCodemode.Proxy.Validator do
   defp validate_body(%{request_body: %{"schema" => schema}}, body),
     do: check(body, schema, "request body")
 
+  # A body with no `schema` key at all: the operation was read straight from
+  # a store, so `request_body` is still the document's own `requestBody`
+  # node (`OapiCodemode.Operation`), or the read-time extraction found no
+  # media type to take a schema from. Validate what can be validated — a
+  # body with no schema is `:ok`, per this module's guardrail-not-firewall
+  # remit — rather than refuse the request over our own missing work.
+  defp validate_body(_op, _body), do: :ok
+
   defp check(_value, nil, _where), do: :ok
 
   defp check(value, %{"enum" => enum} = schema, where) do

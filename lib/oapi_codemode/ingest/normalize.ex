@@ -10,7 +10,8 @@ defmodule OapiCodemode.Ingest.Normalize do
   Reference Object is followed only far enough to learn `{name, in,
   required}` — recorded in `param_index` and used for the OpenAPI
   path/operation merge — while `parameters` keeps the `$ref`. Nothing
-  referenced is ever inlined here.
+  referenced is ever inlined here, and the `requestBody` is kept verbatim
+  for the same reason (`operations/2`'s `:request_body` option).
 
   Fields are scalar-coerced because they become typed store columns: a
   non-string `operationId` is treated as absent, non-string `summary` and
@@ -39,14 +40,42 @@ defmodule OapiCodemode.Ingest.Normalize do
   @spec methods() :: [String.t()]
   def methods, do: @methods
 
-  @spec operations(map()) :: [Operation.t()]
-  def operations(spec) do
+  @doc """
+  Extracts the operation list.
+
+  `:request_body` says what becomes of an operation's `requestBody`:
+
+    * `:extract` (the default) — put it through `extract_body/1` here. The
+      legacy `Ingest.ingest/1` path, whose document is already dereferenced,
+      so the media type chosen now is the one a later read would choose.
+    * `:verbatim` — keep the node exactly as the document wrote it. The
+      `Ingest.decompose/1` path, whose refs are still intact: a Reference
+      Object has no `content` to choose a media type from, so choosing here
+      would read it for a `schema` key it does not have and lose the body
+      from the stored row for good. `OapiCodemode.Resolve` resolves first
+      and calls `extract_body/1` after, on every body alike.
+  """
+  @spec operations(map(), keyword()) :: [Operation.t()]
+  def operations(spec, opts \\ []) do
+    body_mode = body_mode!(opts)
+
     spec
     |> Map.get("paths", %{})
     |> paths_map()
     |> Enum.sort_by(fn {path, _} -> path end)
-    |> Enum.flat_map(fn {path, item} -> path_operations(path, item, spec) end)
+    |> Enum.flat_map(fn {path, item} -> path_operations(path, item, spec, body_mode) end)
     |> dedupe_ids()
+  end
+
+  defp body_mode!(opts) do
+    case Keyword.get(opts, :request_body, :extract) do
+      mode when mode in [:extract, :verbatim] ->
+        mode
+
+      other ->
+        raise ArgumentError,
+              "request_body: must be :extract or :verbatim, got: #{inspect(other)}"
+    end
   end
 
   # Specs in the wild are dirty (tenant-uploaded, not authored by us):
@@ -56,7 +85,7 @@ defmodule OapiCodemode.Ingest.Normalize do
   defp paths_map(paths) when is_map(paths), do: paths
   defp paths_map(_), do: %{}
 
-  defp path_operations(path, item, spec) when is_map(item) do
+  defp path_operations(path, item, spec, body_mode) when is_map(item) do
     path_level_params = param_list(Map.get(item, "parameters", []))
 
     for method <- @methods, op = item[method], is_map(op) do
@@ -73,7 +102,7 @@ defmodule OapiCodemode.Ingest.Normalize do
         tags: op["tags"] |> list_or_empty() |> Enum.filter(&is_binary/1),
         parameters: parameters,
         param_index: Enum.map(parameters, &param_identity(&1, spec)),
-        request_body: extract_body(op["requestBody"]),
+        request_body: request_body(op["requestBody"], body_mode),
         responses: map_or_nil(op["responses"]),
         deprecated: op["deprecated"] === true,
         security: list_or_nil(op["security"]) || list_or_nil(spec["security"])
@@ -81,7 +110,13 @@ defmodule OapiCodemode.Ingest.Normalize do
     end
   end
 
-  defp path_operations(_path, _item, _spec), do: []
+  defp path_operations(_path, _item, _spec, _body_mode), do: []
+
+  # A `requestBody` that isn't a map is neither a Request Body Object nor a
+  # Reference Object, so there is nothing to keep: lenient-ignore, same as
+  # `responses`.
+  defp request_body(node, :verbatim), do: map_or_nil(node)
+  defp request_body(node, :extract), do: extract_body(node)
 
   # Lenient-ignore policy (see `paths_map/1` above): a field that isn't the
   # shape the spec promises is dropped rather than raising — same policy
@@ -180,22 +215,18 @@ defmodule OapiCodemode.Ingest.Normalize do
   @doc """
   Picks the media type a request body should be sent as, and its schema.
 
-  Public because read-time resolution needs the same answer: when `Resolve`
-  follows a `$ref`'d `requestBody` to its component, it must call this
-  function on the resolved body rather than reimplement the JSON-preferring
-  media-type choice. Then a body that was inlined in the document and a
-  body that was referenced produce the identical `%{"required",
-  "content_type", "schema"}` shape by construction, instead of by two
-  implementations agreeing.
+  Public because read-time resolution needs the same answer: `Resolve`
+  resolves a stored body's refs and then calls this function on the result,
+  rather than reimplement the JSON-preferring media-type choice. Then a body
+  the document inlined and a body it wrote as a Reference Object produce the
+  identical `%{"required", "content_type", "schema"}` shape by construction,
+  instead of by two implementations agreeing.
+
+  Takes a Request Body Object. Anything else — a Reference Object nobody
+  resolved, a marker, a scalar — is no body: `nil`.
   """
   @spec extract_body(term()) :: map() | nil
   def extract_body(nil), do: nil
-
-  # A `requestBody` that is itself a Reference Object is kept verbatim: the
-  # content type and schema live in the referenced component, and resolving
-  # payload refs is read-time work (`Resolve`), not decompose-time work.
-  # Dropping it here would lose the body from the stored row for good.
-  def extract_body(%{"$ref" => ref} = body) when is_binary(ref), do: body
 
   # `content` must be a map (media-type -> media object) per the OpenAPI
   # spec; a malformed non-map `content` is treated as no body at all
@@ -204,21 +235,33 @@ defmodule OapiCodemode.Ingest.Normalize do
   # `schema` is read below) — a malformed non-map media object is treated
   # as a media object with no schema, rather than raising.
   def extract_body(%{"content" => content} = body) when is_map(content) do
-    fallback = Enum.at(content, 0, {nil, %{}})
-
-    {content_type, media} =
-      Enum.find(content, fallback, fn {ct, _} -> ct =~ "json" end)
-
-    schema = if is_map(media), do: media["schema"]
+    {content_type, media} = choose_media_type(content)
 
     %{
       "required" => Map.get(body, "required", false),
       "content_type" => content_type,
-      "schema" => schema
+      "schema" => if(is_map(media), do: media["schema"])
     }
   end
 
   def extract_body(_), do: nil
+
+  # JSON preferred, else the first media type in key order.
+  #
+  # Only keys that *are* media types are eligible, and a media type always
+  # holds a `/` ("application/json", "text/*", "*/*"). A key without one is
+  # the residue of a Reference Object standing where the map of media types
+  # belongs: `"content": {"$ref": …}` leaves `"$ref"` when nobody resolved
+  # it, and `"content"` or `"schema"` when somebody did and the target was a
+  # Request Body Object or a Media Type Object rather than a map of media
+  # types. OpenAPI forbids a Reference Object in that position; rather than
+  # fabricate a `Content-Type` header out of the wreckage we decline to name
+  # one, and the body comes back `"content_type" => nil`.
+  defp choose_media_type(content) do
+    eligible = Enum.filter(content, fn {ct, _} -> is_binary(ct) and String.contains?(ct, "/") end)
+
+    Enum.find(eligible, List.first(eligible) || {nil, nil}, fn {ct, _} -> ct =~ "json" end)
+  end
 
   defp dedupe_ids(ops) do
     {ops, _seen} =

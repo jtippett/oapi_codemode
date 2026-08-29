@@ -88,9 +88,14 @@ defmodule OapiCodemode.SpecStore.ETS do
     with :ok <- ensure_known(table, ref),
          {:ok, canonical} <- fetch(table, {:canonical, spec_id}),
          {:ok, target} <- resolve(canonical, pointer) do
-      if encoded_size(target) > max_bytes, do: {:error, :too_large}, else: {:ok, target}
+      if within?(target, max_bytes), do: {:ok, target}, else: {:error, :too_large}
     end
   end
+
+  # `:infinity` refuses nothing, and does not pay to measure what it would
+  # have allowed either.
+  defp within?(_target, :infinity), do: true
+  defp within?(target, max_bytes), do: encoded_size(target) <= max_bytes
 
   # The canonical bytes are our own, encoded from a decoded term at
   # decompose time, so decoding them cannot fail. `Pointer.resolve/3` says

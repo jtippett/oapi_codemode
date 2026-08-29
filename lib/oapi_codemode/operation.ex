@@ -9,19 +9,19 @@ defmodule OapiCodemode.Operation do
   schema, so the identity is resolved once at decompose time and the `$ref`
   itself is kept.
 
-  `request_body` is a union of two shapes, and callers must handle both:
+  `request_body` is the operation's `requestBody` node exactly as the
+  document wrote it, refs intact — a Request Body Object, or a Reference
+  Object standing in for one. Which media type the body is sent as, and
+  which schema it must satisfy, are not decided here: a Reference Object
+  has no `content` to decide them from, so
+  `OapiCodemode.Ingest.Normalize.extract_body/1` runs at read time, after
+  `OapiCodemode.Resolve` has resolved the node. `nil` means the operation
+  declares no body, or wrote one too malformed to be an object at all.
 
-    * `%{"$ref" => pointer}` — the document wrote the whole `requestBody`
-      as a Reference Object. It is stored verbatim and resolved lazily at
-      read time, which then applies
-      `OapiCodemode.Ingest.Normalize.extract_body/1` to the target to reach
-      the shape below.
-    * `%{"required" => boolean, "content_type" => string | nil, "schema" =>
-      term | nil}` — the extracted body: one chosen media type (JSON
-      preferred) and its schema, whose own `$ref`s are still intact.
-
-  `nil` means the operation declares no body, or declared one too malformed
-  to read.
+  (The legacy `OapiCodemode.Ingest.ingest/1` path, whose document is
+  dereferenced before extraction, fills this field with
+  `extract_body/1`'s output instead — the same shape a read produces. See
+  `OapiCodemode.Ingest.Normalize.operations/2`.)
 
   The remaining fields are the document's own, scalar-coerced by
   `Normalize` (a value of the wrong type is dropped, never fatal):

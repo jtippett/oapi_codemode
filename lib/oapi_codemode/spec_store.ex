@@ -20,8 +20,9 @@ defmodule OapiCodemode.SpecStore do
   work done against `components/3` (bulk, for the stored component kinds)
   and `pointer/4` (the slow path, for same-document pointers that are not
   components — into `paths`, `examples`, anywhere `$ref` may legally point).
-  Both are bounded: `pointer/4` takes a byte budget and answers
-  `{:error, :too_large}` rather than allocating an oversized target.
+  Both are bounded: `pointer/4` takes a byte budget — `Jason`-encoded bytes,
+  or `:infinity` — and answers `{:error, :too_large}` rather than allocating
+  an oversized target.
 
   Two implementations: `OapiCodemode.SpecStore.ETS` here, and
   `Gentility.Integrations.SpecStore.Ecto` downstream. Both are held to
@@ -223,9 +224,24 @@ defmodule OapiCodemode.SpecStore do
   The slow path, for refs that are not stored components. The returned term
   is bounded: a target whose encoded size exceeds `max_bytes` comes back
   `{:error, :too_large}`, which the resolver turns into `$truncated`.
+  `:infinity` asks for the target whatever its size — an unbounded resolve
+  names no ceiling of its own rather than invent one.
+
+  The measure is **`Jason`-encoded bytes**, the same measure
+  `OapiCodemode.Ingest` caps a stored node by and `OapiCodemode.Resolve`
+  charges a budget in, so a resolve's arithmetic and a store's refusals agree.
+  A store may be **stricter** — refuse a target this measure would have
+  allowed, because its own encoding is fatter or because it bounds the read
+  before allocating — but never more lenient: a caller's budget is the one
+  number keeping a 20 MB schema out of a sandbox, and a store that stretches
+  it silently breaks that promise.
   """
-  @callback pointer(handle(), ref(), pointer :: String.t(), max_bytes :: non_neg_integer()) ::
-              result(json())
+  @callback pointer(
+              handle(),
+              ref(),
+              pointer :: String.t(),
+              max_bytes :: non_neg_integer() | :infinity
+            ) :: result(json())
 
   @doc "See `c:put/2`."
   @spec put(store(), Decomposed.t()) :: {:ok, ref()} | {:error, term()}
@@ -248,7 +264,7 @@ defmodule OapiCodemode.SpecStore do
   def components({module, handle}, ref, keys), do: module.components(handle, ref, keys)
 
   @doc "See `c:pointer/4`."
-  @spec pointer(store(), ref(), String.t(), non_neg_integer()) :: result(json())
+  @spec pointer(store(), ref(), String.t(), non_neg_integer() | :infinity) :: result(json())
   def pointer({module, handle}, ref, pointer, max_bytes),
     do: module.pointer(handle, ref, pointer, max_bytes)
 end

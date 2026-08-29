@@ -14,6 +14,9 @@ defmodule OapiCodemode.ResolveTest do
 
     def calls({__MODULE__, {_table, log}}), do: Agent.get(log, &Enum.reverse(&1))
 
+    @doc "The wrapped table, for wrapping the same store in a second log."
+    def table({__MODULE__, {table, _log}}), do: table
+
     @impl SpecStore
     def put({table, _log}, decomposed), do: ETS.put(table, decomposed)
 
@@ -274,26 +277,71 @@ defmodule OapiCodemode.ResolveTest do
   end
 
   describe "store reads" do
-    test "components are fetched in one bulk call per breadth-first layer", %{
+    # One bulk call per breadth-first layer, and the layers run section by
+    # section — parameters, then the request body, then responses — because
+    # that is what makes a `:request` read charge for exactly the prefix a
+    # `:describe` read charges for. The cost of the ordering is visible here:
+    # sections that could have shared a layer no longer do.
+    test "components are fetched one layer at a time, section by section", %{
       counting: counting,
       ref: ref
     } do
       assert {:ok, _op} = Resolve.operation(counting, ref, "createWidget", for: :describe)
 
-      assert [
+      assert CountingStore.calls(counting) == [
                {:operation, "createWidget"},
-               {:components, first},
-               {:components, second}
-             ] = CountingStore.calls(counting)
-
-      assert Enum.sort(first) == [
-               {"parameters", "Page"},
-               {"requestBodies", "WidgetBody"},
-               {"responses", "NotFound"},
-               {"schemas", "Widget"}
+               # parameters
+               {:components, [{"parameters", "Page"}]},
+               # request_body, then what its component named, then what that named
+               {:components, [{"requestBodies", "WidgetBody"}]},
+               {:components, [{"schemas", "Widget"}]},
+               {:components, [{"schemas", "Part"}]},
+               # responses — `Widget` is already in the table, so only the
+               # response component is read
+               {:components, [{"responses", "NotFound"}]}
              ]
+    end
 
-      assert second == [{"schemas", "Part"}]
+    test "a :request read's component calls are a prefix of a :describe read's", %{
+      counting: counting,
+      ref: ref
+    } do
+      assert {:ok, _op} = Resolve.operation(counting, ref, "createWidget", for: :request)
+      request_calls = CountingStore.calls(counting)
+
+      describe = CountingStore.new(CountingStore.table(counting))
+      assert {:ok, _op} = Resolve.operation(describe, ref, "createWidget", for: :describe)
+      describe_calls = CountingStore.calls(describe)
+
+      assert Enum.take(describe_calls, length(request_calls)) == request_calls
+      assert length(describe_calls) > length(request_calls)
+    end
+
+    test "a layer larger than one chunk is fetched in lexical chunks" do
+      {counting, ref} = wide_store(40)
+
+      assert {:ok, op} = Resolve.operation(counting, ref, "wide", for: :request)
+      assert length(op.parameters) == 40
+
+      assert [{:operation, "wide"}, {:components, first}, {:components, second}] =
+               CountingStore.calls(counting)
+
+      assert length(first) == 32
+      assert length(second) == 8
+
+      # Lexical, so the chunk boundary falls in the same place on every run.
+      names = Enum.map(first ++ second, fn {"schemas", name} -> name end)
+      assert names == Enum.sort(names)
+    end
+
+    test "a spent budget stops the next chunk being fetched at all" do
+      {counting, ref} = wide_store(40)
+
+      assert {:ok, op} = Resolve.operation(counting, ref, "wide", for: :request, max_bytes: 0)
+
+      # Not one component read: nothing that could have fit was asked for.
+      assert CountingStore.calls(counting) == [{:operation, "wide"}]
+      assert Enum.all?(op.parameters, &(&1["schema"] == %{"$truncated" => true}))
     end
 
     test "the operation read comes first, and its :not_found is a hard error", %{
@@ -417,6 +465,44 @@ defmodule OapiCodemode.ResolveTest do
                "schema" => nil
              }
     end
+  end
+
+  # One operation whose parameters name `count` distinct schema components, so
+  # that a single breadth-first layer is wider than one fetch chunk.
+  defp wide_store(count) do
+    schemas =
+      for n <- 0..(count - 1),
+          into: %{},
+          do: {"S#{String.pad_leading("#{n}", 2, "0")}", %{"type" => "integer", "minimum" => n}}
+
+    parameters =
+      for {name, _} <- Enum.sort(schemas),
+          do: %{
+            "name" => "p_#{name}",
+            "in" => "query",
+            "schema" => %{"$ref" => "#/components/schemas/#{name}"}
+          }
+
+    spec =
+      Jason.encode!(%{
+        "openapi" => "3.0.3",
+        "info" => %{"title" => "Wide", "version" => "1"},
+        "components" => %{"schemas" => schemas},
+        "paths" => %{
+          "/wide" => %{
+            "get" => %{
+              "operationId" => "wide",
+              "parameters" => parameters,
+              "responses" => %{"200" => %{"description" => "ok"}}
+            }
+          }
+        }
+      })
+
+    {:ok, decomposed} = Ingest.decompose(spec)
+    table = ETS.new()
+    {:ok, ref} = ETS.put(table, decomposed)
+    {CountingStore.new(table), ref}
   end
 
   defp schema_of(op, param_name) do

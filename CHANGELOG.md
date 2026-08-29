@@ -7,8 +7,8 @@
 - `OapiCodemode.Ingest.decompose/1` and `%OapiCodemode.Decomposed{}`: take a
   document apart into canonical evidence, the document's own fields, this
   decomposer's projection, one entry per operation and one per component,
-  inlining nothing. Read-time resolution is the caller's job. The legacy
-  whole-document `ingest/1` path is unchanged.
+  inlining nothing. Read-time resolution is the caller's job. It replaces the
+  whole-document `ingest/1` path (see Removed).
 - `OapiCodemode.Ingest.index_entry/1`: the single definition of a slim-index
   entry. The projection's `index_bytes` is the encoded size of exactly these
   entries, so an index builder must go through it rather than rebuild the
@@ -25,10 +25,41 @@
 - `Operation` gained `description`, `responses`, `deprecated` and
   `param_index`. `request_body` is now a union: either a `$ref` map kept
   verbatim for lazy resolution, or the extracted media-type shape.
-- **Behaviour change on malformed input.** `ingest/1` and `decompose/1` now
-  share `Normalize`'s scalar coercions, which slightly changes what `ingest/1`
-  does with a document that lies about its types: a non-string `operationId`
+- **Behaviour change on malformed input.** Decomposition applies `Normalize`'s
+  scalar coercions throughout, which slightly changes what ingesting does with
+  a document that lies about its types: a non-string `operationId`
   is treated as absent (the id is derived instead of being carried through), a
   non-string `summary` or `description` becomes `nil` rather than the raw
   value, non-string elements of `tags` are dropped, and a non-list `security`
   is coerced rather than passed along. Well-formed documents are unaffected.
+- **Breaking: `OapiCodemode.register/4` binds a store, not an artifact.** It
+  takes `{store, ref}` — a `OapiCodemode.SpecStore` module/handle pair and the
+  `{spec_id, decomposer_version}` a `put/2` returned — and the registry holds
+  that binding plus the runtime `ApiConfig` and a small cache (the slim index,
+  pre-encoded for the sandbox, plus title, tags and security schemes). No spec
+  bytes live in the registry. Registration reads the store exactly twice
+  (`meta/2`, `index/2`) and refuses, rather than degrading, when: neither the
+  config nor the document names a base URL (`:no_base_url`), the slim index
+  exceeds 8 MB (`:index_too_large`), the ref names a `decomposer_version` this
+  library did not derive (`{:unknown_decomposer_version, version}`), or the
+  store's `index/2` does not encode to the `index_bytes` its `meta/2` reported
+  (`{:index_bytes_mismatch, spliced, reported}`).
+- **Breaking: `OapiCodemode.ingest/1` returns `%OapiCodemode.Decomposed{}`.**
+  It is now `Ingest.decompose/1`. `ingest_and_register/4` is unchanged from the
+  outside: it decomposes and `put`s into a library-private ETS store owned by
+  the registry process, then registers the resulting binding.
+- **Breaking: `search_apis`'s `specs.<api>` global is the slim operation
+  index** — an array of `{id, method, path, summary, tags, params}` — not the
+  dereferenced document. Sandbox code that walked `specs.<api>.paths` must
+  iterate the array instead.
+- `OapiCodemode.SpecStore.OperationSummary` gained `segments`, derived from
+  `path` (it is not part of the JSON entry), so the proxy can match against
+  the registry's cached index and resolve only the one operation it is about
+  to send.
+
+### Removed
+
+- **Breaking: `OapiCodemode.Artifact` and the whole-document `ingest/1`
+  pipeline.** Nothing dereferences a whole document at ingest any more:
+  decomposition stores the pieces and `OapiCodemode.Resolve` follows the refs
+  of the one operation being read.

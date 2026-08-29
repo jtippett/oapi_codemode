@@ -7,9 +7,10 @@ never sees your credentials.
 Drop in one or more OpenAPI specs and get two tools for your agent's tool
 loop:
 
-- **`search_apis`** — the LLM writes JS that filters the ingested specs as
-  plain data (`specs.<name>.paths`, ...) inside a sandbox. No network
-  access; it's just exploring the shape of the API surface.
+- **`search_apis`** — the LLM writes JS that filters each spec's slim
+  operation index as plain data (`specs.<name>` is an array of `{id, method,
+  path, summary, tags, params}`) inside a sandbox. No network access; it's
+  just exploring the shape of the API surface.
 - **`execute_api_code`** — the LLM writes JS that calls
   `apis.<name>.request({...})`. Each call is intercepted at the sandbox
   boundary and handled entirely in Elixir: matched against the spec,
@@ -119,20 +120,30 @@ In tests, swap the executor for `OapiCodemode.Executor.Mock` (shipped in
 callbacks from Elixir — no JS engine involved. There's a worked example in
 [A complete integration](#a-complete-integration).
 
-### Caching a parsed spec across registrations
+### Registering a spec you already store
 
-`ingest_and_register/4` parses and registers in one call — fine for a
-boot-time registry that ingests each spec once. Hosts that build a registry
-more often than that (per loop start, per request, ...) should parse once
-and cache the result: `OapiCodemode.ingest/1` is the pure ingest step, and
-`OapiCodemode.register/4` registers an already-ingested `%Artifact{}`
-without re-parsing it.
+`ingest_and_register/4` parses and registers in one call, putting the spec
+into an ETS store the registry owns — fine for a boot-time registry that
+ingests each spec once. Hosts that build a registry more often than that
+(per loop start, per request, ...), or that keep specs in a database, take
+the spec apart once and register the *binding*: `OapiCodemode.ingest/1` is
+the pure decomposition step, `OapiCodemode.SpecStore.put/2` stores the
+pieces, and `OapiCodemode.register/4` registers the `{store, ref}` pair
+without re-parsing anything.
 
 ```elixir
-{:ok, artifact} = OapiCodemode.ingest(File.read!("petstore.json"))
-# ... stash `artifact` in your own cache, keyed however you invalidate it ...
-:ok = OapiCodemode.register(registry, "petstore", artifact, base_url: "https://api.petstore.example.com/v1")
+store = {OapiCodemode.SpecStore.ETS, MyApp.SpecTable.table()}
+
+{:ok, decomposed} = OapiCodemode.ingest(File.read!("petstore.json"))
+{:ok, ref} = OapiCodemode.SpecStore.put(store, decomposed)
+# ... `put/2` is content-addressed and idempotent, so re-putting is free ...
+:ok = OapiCodemode.register(registry, "petstore", {store, ref}, base_url: "https://api.petstore.example.com/v1")
 ```
+
+A registration holds no spec bytes: the registry reads `meta/2` and
+`index/2` once and reads each operation from the store per request. Hosts
+with their own storage implement the `OapiCodemode.SpecStore` behaviour and
+register refs into it.
 
 `register/4` takes the same config options as `ingest_and_register/4` (see
 [Registration options](#registration-options)) and returns

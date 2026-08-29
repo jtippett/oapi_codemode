@@ -23,6 +23,12 @@
 - `OapiCodemode.Pointer.resolve/3` with `arrays: true` resolves numeric array
   index tokens (RFC 6901). Off by default; every existing caller keeps the
   maps-only walk.
+- `OapiCodemode.Registry.collect_unreferenced/2`: frees a projection in the
+  registry's private store that no live binding names. `ingest_and_register/4`
+  calls it on the one path that can strand one — the `put` landed and
+  `register/4` then refused (a name that is not a JS identifier, an index too
+  large, a bad idempotency header) — so a refusal leaves the store exactly as
+  it found it.
 
 ### Changed
 
@@ -78,9 +84,22 @@
   512 KB of resolved JSON per search run, after which it answers
   `{id, error: "describe budget exhausted"}`. Refusals — an unknown id (which
   names the nearest ids), a batch too big, a spent budget, an API outside the
-  call's `:api_allowlist` — are data in the result, never raised errors. The
-  numbers are `OapiCodemode.Tools.describe_limits/0`, which the tool
-  description reads so it states what the callback enforces.
+  call's `:api_allowlist` — are data in the result, never raised errors, and an
+  array of ids always answers an array of the same length in the same order,
+  one entry per id: a batch over the cap refuses per id rather than handing
+  back a bare error object a `.map()` would trip over. The numbers are
+  `OapiCodemode.Tools.describe_limits/0`, which the tool description reads so
+  it states what the callback enforces (the worked example included, which
+  slices its batch to the cap). Metering comes first: a run that has spent its
+  calls or its bytes refuses further describes before touching the registry, so
+  a loop of them costs no lookups.
+- `OapiCodemode.Registry.private_store/1` now documents that its handle is
+  collectible. The registry frees projections in that store which no live
+  binding names, so a ref held where the registry cannot see it — `put`
+  directly and kept, registered into a *second* registry, held across a
+  re-registration of the name it was bound to — can start answering
+  `{:error, :not_found}`. A stale read, never a wrong one. Hosts that want a
+  retention policy of their own make their own `SpecStore.ETS`.
 - `OapiCodemode.SpecStore.OperationSummary` gained `segments`, derived from
   `path` (it is not part of the JSON entry), so the proxy can match against
   the registry's cached index and resolve only the one operation it is about

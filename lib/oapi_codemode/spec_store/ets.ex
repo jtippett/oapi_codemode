@@ -65,9 +65,17 @@ defmodule OapiCodemode.SpecStore.ETS do
   retention. This exists for the one store whose lifetime the library owns —
   `OapiCodemode.Registry`'s private table, where re-registering an api name
   through `OapiCodemode.ingest_and_register/4` supersedes the projection that
-  name held and nothing would otherwise ever free it. Deleting a ref some
-  registration still reads is the caller's mistake to avoid; the registry
-  checks before it calls.
+  name held and nothing would otherwise ever free it.
+
+  So the append-only promise holds for every store but that one, and there
+  it is narrower than it sounds: the registry checks that no *live binding*
+  names the ref, not that nobody is mid-read against it. A run that took its
+  ref before a concurrent re-registration keeps reading a projection that can
+  be deleted underneath it — every read then answers `{:error, :not_found}`
+  (`{:meta, ref}` goes first, below), which surfaces as a `describe` error
+  payload or the proxy's `:resolve` phase. A stale read, never a wrong one:
+  no other document's rows can appear under a ref this one wrote. Deleting a
+  ref a *registration* still names is the caller's mistake to avoid.
 
   `{:meta, ref}` goes first, so a concurrent reader sees `:not_found` rather
   than half a projection — `put/2`'s write order, reversed.

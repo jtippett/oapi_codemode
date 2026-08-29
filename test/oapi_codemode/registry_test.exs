@@ -307,7 +307,7 @@ defmodule OapiCodemode.RegistryTest do
 
       other = start_supervised!({Registry, name: nil}, id: :other)
       refute Registry.private_store(other) == store
-      assert :ets.info(table, :size) == 0
+      assert keys(table) == []
     end
 
     test "is what ingest_and_register puts into", %{reg: reg} do
@@ -336,12 +336,14 @@ defmodule OapiCodemode.RegistryTest do
       assert {:ok, %Meta{title: "One"}} = SpecStore.meta(store, new_ref)
 
       # Not just the keyed rows: the operation and component rows and the
-      # canonical bytes go too, so the table is what it would have been had
-      # the superseded document never been registered at all.
+      # canonical bytes go too, so the table holds exactly what it would have
+      # held had the superseded document never been registered at all. Refs
+      # are content-addressed, so the same document put into a fresh registry
+      # lands on the very same keys — compare the key sets, not their size.
       fresh = start_supervised!({Registry, name: nil}, id: :fresh)
       :ok = OapiCodemode.ingest_and_register(fresh, "petstore", one_op_spec())
       {ETS, fresh_table} = Registry.private_store(fresh)
-      assert :ets.info(table, :size) == :ets.info(fresh_table, :size)
+      assert keys(table) == keys(fresh_table)
     end
 
     test "re-registering the same document keeps it", %{reg: reg} do
@@ -381,6 +383,50 @@ defmodule OapiCodemode.RegistryTest do
       assert entry.ref == ref
     end
 
+    # I4: the other half of that. `ingest_and_register/4` puts before it
+    # registers, so a refusal at registration leaves a whole projection
+    # nothing will ever name — invisible, unreadable, and there for the life
+    # of the registry. Both refusals below happen after the put: one before
+    # the store is read at all, one only after `meta/2` reports the index.
+    test "a registration refused after the put leaves no orphan behind", %{reg: reg} do
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+      {ETS, table} = Registry.private_store(reg)
+      registered = keys(table)
+
+      assert {:error, {:invalid_idempotency_header, "Authorization"}} =
+               OapiCodemode.ingest_and_register(reg, "one", one_op_spec(),
+                 auto_idempotency_header: "Authorization"
+               )
+
+      assert keys(table) == registered
+
+      assert {:error, :index_too_large} =
+               OapiCodemode.ingest_and_register(reg, "big", oversized_spec())
+
+      assert keys(table) == registered
+
+      # And the collection is of the orphan only: the live registration reads
+      # exactly as it did.
+      {:ok, %{store: store, ref: ref}} = Registry.lookup(reg, "petstore")
+      assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
+      assert {:ok, _op} = SpecStore.operation(store, ref, "getPet")
+    end
+
+    # A ref two names bind is one ref: a refusal that put nothing new must
+    # not free the projection the successful registration is serving.
+    test "a refusal on a document already registered frees nothing", %{reg: reg} do
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+      {ETS, table} = Registry.private_store(reg)
+      registered = keys(table)
+
+      assert {:error, {:invalid_api_name, "not a js name"}} =
+               OapiCodemode.ingest_and_register(reg, "not a js name", Fixtures.clean_3_1())
+
+      assert keys(table) == registered
+      {:ok, %{store: store, ref: ref}} = Registry.lookup(reg, "petstore")
+      assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
+    end
+
     # A host's own store is the host's retention policy. The registry collects
     # only the one store whose lifetime it owns.
     test "a store the registry does not own is never collected", %{
@@ -396,6 +442,36 @@ defmodule OapiCodemode.RegistryTest do
       assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
       assert :ets.member(table, {:operation, ref, "getPet"})
     end
+  end
+
+  # A key set, not a row count: two tables of the same size can hold
+  # different rows. Every key is content-addressed, so the same documents put
+  # into two registries land on exactly the same keys.
+  defp keys(table), do: table |> :ets.tab2list() |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+
+  # An index over the registry's 8 MB ceiling. The summary is what the slim
+  # index carries verbatim, so a handful of operations with enormous
+  # summaries is the cheapest document that trips it — each row still under
+  # the 1 MB per-node cap that would otherwise refuse at ingest instead.
+  defp oversized_spec do
+    paths =
+      for i <- 1..10, into: %{} do
+        {"/big#{i}",
+         %{
+           "get" => %{
+             "operationId" => "big#{i}",
+             "summary" => String.duplicate("s", 900_000),
+             "responses" => %{}
+           }
+         }}
+      end
+
+    Jason.encode!(%{
+      "openapi" => "3.1.0",
+      "info" => %{"title" => "Big"},
+      "servers" => [%{"url" => "https://big.example.com"}],
+      "paths" => paths
+    })
   end
 
   defp one_op_spec do

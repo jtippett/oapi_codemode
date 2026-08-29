@@ -12,7 +12,20 @@ defmodule OapiCodemode.Registry do
   search index — and caches only what every later call needs. Everything
   else (an operation, its schemas) is read from the store per call, against
   the `ref` this registration was built on, so a newer projection of the
-  same document cannot change what a running loop sees.
+  same document cannot change what a running loop sees: a ref is frozen for
+  whoever holds it.
+
+  One qualification, and it applies to the private store below and to
+  nothing else. That store is one the registry *is*, not one a registration
+  merely names, so the registry also frees a projection no live binding
+  references any more — on re-registration, and on
+  `collect_unreferenced/2`. A run still holding a ref that a concurrent
+  re-registration just unbound therefore reads a projection that may be
+  gone: its next `describe` or resolve fails cleanly (`:not_found`, surfaced
+  as a `describe` error payload or the proxy's `:resolve` phase) rather than
+  answering out of the *new* projection. Never a wrong answer, occasionally
+  a lost one. A host's own store is never collected, so a ref into it stays
+  readable for as long as the host keeps it.
 
   Rows are `{api_name, {store, ref}, %ApiConfig{}, cache}`, where the cache
   is the index twice over — as `%OperationSummary{}`s for the matcher, and
@@ -137,9 +150,37 @@ defmodule OapiCodemode.Registry do
   registry process, so a host with one small spec and no store of its own
   keeps its one-call registration: ingest, put, register. Hosts that have a
   store of their own never touch it.
+
+  > #### This handle is collectible {: .warning}
+  >
+  > The registry frees projections in this store that no live binding
+  > references (see the moduledoc). A ref held anywhere the registry cannot
+  > see it — `put` directly and kept by the caller, registered into a
+  > *second* registry, held across a re-registration of the name it was
+  > bound to — can therefore start answering `{:error, :not_found}`. A host
+  > that needs a store with a retention policy of its own should make one
+  > (`OapiCodemode.SpecStore.ETS.new/0`) rather than borrow this one.
   """
   @spec private_store(GenServer.server()) :: SpecStore.store()
   def private_store(server), do: GenServer.call(server, :private_store)
+
+  @doc """
+  Frees `ref` in the private store if no live binding references it.
+
+  For the one caller that can strand a projection: a
+  `OapiCodemode.ingest_and_register/4` whose `put` landed and whose
+  registration was then refused. The put wrote a whole projection nothing
+  will ever name, and without this it would sit in the table for the life of
+  the registry.
+
+  The check and the delete both run in the registry process, so a
+  registration racing this call either lands first — and its binding is seen,
+  and nothing is freed — or lands after, on a ref this call has already
+  decided about. A ref in any other store, or a ref some name still binds, is
+  left alone.
+  """
+  @spec collect_unreferenced(GenServer.server(), SpecStore.ref()) :: :ok
+  def collect_unreferenced(server, ref), do: GenServer.call(server, {:collect_unreferenced, ref})
 
   defp check_api_name(name) do
     if is_binary(name) and Regex.match?(@api_name_re, name),
@@ -287,6 +328,16 @@ defmodule OapiCodemode.Registry do
     {:reply, store, %{state | private_store: store}}
   end
 
+  # I4: the orphan case. A `put` into the private store that no registration
+  # ever bound — `ingest_and_register/4` refused at `register/4` — leaves a
+  # projection nothing names. Freeing it has to happen here rather than in
+  # the caller, so that a registration of the same ref racing the refusal is
+  # either already visible in the table or not yet attempted.
+  def handle_call({:collect_unreferenced, ref}, _from, state) do
+    if store = state.private_store, do: collect_binding(state, {store, ref})
+    {:reply, :ok, state}
+  end
+
   # The private store is the one store whose lifetime the registry owns, so
   # it is the one store the registry may collect. Re-registering an api name
   # through `ingest_and_register/4` supersedes the projection that name held;
@@ -297,7 +348,10 @@ defmodule OapiCodemode.Registry do
   # here, so a live projection is never freed on a refusal. And only when no
   # other name still reads it — two APIs may be registered from the same
   # document, which is the same ref.
-  defp collect(state, [{_name, {store, ref} = binding, _config, _cache}]) do
+  defp collect(state, [{_name, binding, _config, _cache}]), do: collect_binding(state, binding)
+  defp collect(_state, []), do: :ok
+
+  defp collect_binding(state, {store, ref} = binding) do
     if store == state.private_store and not referenced?(state, binding) do
       {ETS, handle} = store
       ETS.delete_projection(handle, ref)
@@ -305,8 +359,6 @@ defmodule OapiCodemode.Registry do
 
     :ok
   end
-
-  defp collect(_state, []), do: :ok
 
   # One row per api name, so this is a handful of tuples — cheaper to read
   # and to reason about than a match spec around a nested literal binding.

@@ -65,21 +65,31 @@ defmodule OapiCodemode.Tools.Descriptions do
       security: unknown[] | null;                  // names schemes; credentials are server-side
     }
 
+    interface Failed {           // describe() refusing one id
+      id: unknown;               // the id you asked for
+      error: string;             // why: unknown id, budget spent, batch too big
+    }
+
     declare const specs: Record<string, {
       operations: Operation[];
-      describe(ids: string | string[]): Promise<Described | Described[]>;
+      describe(ids: string): Promise<Described | Failed>;
+      describe(ids: string[]): Promise<Array<Described | Failed>>;
     }>;
 
+    An array of ids always answers with an array of the same length, in the
+    same order, one entry per id — so `.map()` over the result is safe even
+    when some ids were refused. Refusals are data, never thrown: an id the
+    index does not hold comes back as `{ id, error }` naming the nearest ids,
+    so one bad id never loses the rest of the batch.
+
     describe() budgets — filter first, describe only what you need:
-      * at most #{limits.max_ids} ids per call;
+      * at most #{limits.max_ids} ids per call. A bigger batch is refused
+        whole — every id answers `{ id, error }` and nothing is read, so slice
+        your list down to #{limits.max_ids} and call again for the rest;
       * each id costs one call against this run's call limit;
       * one run may resolve #{div(limits.max_bytes, 1024)} KB in total, after
         which every describe answers
         `{ id, error: "describe budget exhausted" }`.
-
-    An id the index does not hold comes back as `{ id, error }` naming the
-    nearest ids, rather than throwing, so one bad id never loses the rest of
-    the batch.
 
     A schema can carry a marker where the document could not be followed:
     `{ "$circular": name }` for a recursive schema, `{ "$unresolved": ref }`
@@ -102,10 +112,12 @@ defmodule OapiCodemode.Tools.Descriptions do
     }
 
     // Then get the full detail of the few you picked
+    // (never ask for more ids than one call takes — see the budgets above)
     async () => {
       const ids = specs.#{api}.operations
         .filter(op => op.method === "post")
-        .map(op => op.id);
+        .map(op => op.id)
+        .slice(0, #{limits.max_ids});
       const described = await specs.#{api}.describe(ids);
       return described.map(op => ({ id: op.id, body: op.requestBody, params: op.parameters }));
     }

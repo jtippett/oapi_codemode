@@ -31,11 +31,26 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
     assert desc =~ "interface Operation {"
     assert desc =~ "interface Described {"
     assert desc =~ "operations: Operation[];"
-    assert desc =~ "describe(ids: string | string[]): Promise<Described | Described[]>;"
+    # A refused id is data, so the declared return type says so — one id
+    # answers one object, a batch answers one object per id.
+    assert desc =~ "interface Failed {"
+    assert desc =~ "describe(ids: string): Promise<Described | Failed>;"
+    assert desc =~ "describe(ids: string[]): Promise<Array<Described | Failed>>;"
+    assert desc =~ "An array of ids always answers with an array of the same length"
     assert desc =~ "specs.petstore —"
     # worked examples: filter the index, then describe what survived
     assert desc =~ "Object.entries"
     assert desc =~ "specs.petstore.describe(ids)"
+  end
+
+  # I1: the example is what the model copies. On a real spec the unsliced
+  # version asks for hundreds of ids and every one of them comes back
+  # refused, so the example has to carry the cap it teaches.
+  test "the describe example slices the batch to the cap the callback enforces", %{reg: reg} do
+    desc = Descriptions.search(Registry.list(reg))
+    limits = OapiCodemode.Tools.describe_limits()
+
+    assert desc =~ ".slice(0, #{limits.max_ids});"
   end
 
   # The description IS the documentation: budgets the model is not told about

@@ -54,6 +54,12 @@ defmodule OapiCodemode do
   `config_opts` contains a key `ApiConfig` doesn't define (e.g. a typo'd
   option name) — a host building config from user/config-file input gets a
   value it can act on instead of a `KeyError` crash.
+
+  A refusal leaves nothing behind: this is the one path that writes into the
+  private store, so when the `put` lands and `register/4` then refuses (a
+  name that is not a JS identifier, an index too large, a bad idempotency
+  header), the projection nothing came to bind is collected before the error
+  is returned. See `OapiCodemode.Registry.collect_unreferenced/2`.
   """
   @spec ingest_and_register(GenServer.server(), String.t(), String.t(), keyword()) ::
           :ok | {:error, term()}
@@ -61,7 +67,17 @@ defmodule OapiCodemode do
     with {:ok, decomposed} <- ingest(raw_spec),
          store = Registry.private_store(registry),
          {:ok, ref} <- SpecStore.put(store, decomposed) do
-      register(registry, name, {store, ref}, config_opts)
+      case register(registry, name, {store, ref}, config_opts) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          # I4: the put landed, the binding did not. Everything the refusal
+          # wrote is unreachable — unless this very ref was already bound
+          # under some other name, which the registry checks.
+          Registry.collect_unreferenced(registry, ref)
+          {:error, reason}
+      end
     end
   end
 

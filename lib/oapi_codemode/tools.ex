@@ -65,10 +65,10 @@ defmodule OapiCodemode.Tools do
   instead.
 
   M6: the descriptions are a snapshot of registry state at the moment
-  `definitions/1` is called. A host that registers, re-registers, or
-  unregisters an API afterwards must call `definitions/1` again and re-emit
-  the tools — otherwise the model is told about an API surface that no
-  longer exists (the handlers themselves re-read the registry per call, so
+  `definitions/1` is called. A host that registers or re-registers an API
+  afterwards must call `definitions/1` again and re-emit the tools —
+  otherwise the model is told about an API surface that is no longer the one
+  it will reach (the handlers themselves re-read the registry per call, so
   they stay correct; only the descriptions go stale).
   """
 
@@ -85,6 +85,10 @@ defmodule OapiCodemode.Tools do
   # window — `:max_calls` bounds the number of reads, not their size.
   @describe_max_ids 10
   @describe_max_bytes 512 * 1024
+
+  # One spelling of the spent-budget refusal: the tool description quotes it
+  # verbatim, so it is said once here.
+  @budget_spent "describe budget exhausted"
 
   @code_schema %{
     "type" => "object",
@@ -291,40 +295,69 @@ defmodule OapiCodemode.Tools do
 
       # M4 sibling: a shape mistake the model can fix.
       _args ->
-        %{"error" => "describe() expects an operation id or an array of ids"}
+        shape_error()
     end
   end
 
-  # The allowlist guarantee is enforced here, before any store read, exactly
+  # Two orderings meet here, and both matter.
+  #
+  # I2: the run ledger is consulted BEFORE the permit/lookup pair, mirroring
+  # the request path's reserve-before-dispatch order. A run that has spent
+  # its calls or its bytes must not buy a registry round trip per refusal,
+  # or a loop of describes past the limit would cost exactly the traffic the
+  # limit exists to stop. This is a check, not a charge — the per-id
+  # reservation still happens in `charge_call/3`, which is what keeps
+  # concurrent callbacks from racing past `:max_calls`.
+  #
+  # The allowlist guarantee is then enforced before any store read, exactly
   # as `dispatch/5` enforces it for `request`: the globals filtering only
   # keeps the model from being shown APIs it cannot reach, so an api name the
   # guest writes out itself must be checked again.
   defp describe(registry, names, api_name, ids, max_calls, ledger) do
-    with :ok <- permit(registry, names, api_name),
-         {:ok, entry} <- Registry.lookup(registry, api_name) do
-      describe_ids(entry, ids, max_calls, ledger)
-    else
-      {:error, reason} -> %{"error" => permit_error(reason, api_name, names)}
+    case remaining(ledger, max_calls) do
+      :ok ->
+        with :ok <- permit(registry, names, api_name),
+             {:ok, entry} <- Registry.lookup(registry, api_name) do
+          describe_ids(entry, ids, max_calls, ledger)
+        else
+          {:error, reason} -> %{"error" => permit_error(reason, api_name, names)}
+        end
+
+      {:refused, message} ->
+        refusal(ids, message)
     end
   end
+
+  # Array in, array out: a refusal that applies to the whole call still
+  # answers per id, so guest code mapping over the result never has to
+  # branch on the shape it got back.
+  defp refusal(ids, message) when is_list(ids), do: Enum.map(ids, &describe_error(&1, message))
+  defp refusal(id, message) when is_binary(id), do: describe_error(id, message)
+  defp refusal(_ids, _message), do: shape_error()
+
+  defp shape_error, do: %{"error" => "describe() expects an operation id or an array of ids"}
 
   defp describe_ids(entry, id, max_calls, ledger) when is_binary(id),
     do: describe_one(entry, id, max_calls, ledger)
 
   defp describe_ids(entry, ids, max_calls, ledger) when is_list(ids) do
     if length(ids) > @describe_max_ids do
-      %{
-        "error" =>
-          "describe() takes at most #{@describe_max_ids} ids per call, got #{length(ids)}. " <>
-            "Describe the ones you need most, in batches."
-      }
+      # I1: array in, array out — the model is taught that a batch answers
+      # per id, so an over-cap batch refuses per id too rather than handing
+      # back a bare error object a `.map()` would trip over. Nothing is
+      # charged and nothing is read: this batch buys no reads at all.
+      Enum.map(ids, &describe_error(&1, over_cap_message(length(ids))))
     else
       Enum.map(ids, &describe_one(entry, &1, max_calls, ledger))
     end
   end
 
-  defp describe_ids(_entry, _ids, _max_calls, _ledger),
-    do: %{"error" => "describe() expects an operation id or an array of ids"}
+  defp describe_ids(_entry, _ids, _max_calls, _ledger), do: shape_error()
+
+  defp over_cap_message(count) do
+    "describe() takes at most #{@describe_max_ids} ids per call, got #{count}. " <>
+      "Describe the ones you need most, in batches."
+  end
 
   defp describe_one(entry, id, max_calls, ledger) when is_binary(id) do
     with :ok <- charge_call(ledger, max_calls, id),
@@ -599,20 +632,42 @@ defmodule OapiCodemode.Tools do
     :exit, _ -> :drop
   end
 
+  # I2: has this run anything left to spend — calls or bytes — without
+  # spending any of it? Read once, before the registry is touched at all.
+  # A dead ledger is a run being torn down: refuse, same as the reservation
+  # and the claim below do.
+  defp remaining(agent, max_calls) do
+    {reserved, spent} = Agent.get(agent, &{&1.reserved, &1.spent})
+
+    cond do
+      max_calls != :infinity and reserved >= max_calls -> {:refused, limit_message(max_calls)}
+      spent >= @describe_max_bytes -> {:refused, @budget_spent}
+      true -> :ok
+    end
+  catch
+    :exit, _ -> {:refused, @budget_spent}
+  end
+
   # Read-then-charge: a resolved operation's size isn't known until the store
-  # answers, so `describe` claims the remaining budget as its `:max_bytes`
-  # ceiling and charges what it actually got. Under an executor that
-  # dispatches callbacks concurrently, that means two calls can each be
-  # granted the same remaining budget and overshoot together — bounded by
-  # `@describe_max_bytes` per in-flight call, which is the trade for not
+  # answers, so `describe` claims the whole remaining budget as the read's
+  # `:max_bytes` ceiling and then charges what it actually got — the payload
+  # as encoded, the operation row's own bytes included.
+  #
+  # The honest worst case, since nothing is held while a read is in flight:
+  # under an executor that dispatches callbacks concurrently (Deno) every
+  # in-flight call can be granted the same remaining budget and they
+  # overshoot together — up to one remaining-budget *per concurrent call*,
+  # not one in total. `:max_calls` bounds how many of those there can ever
+  # be, and `:max_result_tokens` bounds what any of it can put in front of
+  # the model, which is the ceiling that actually matters. The trade is not
   # serialising every read behind a lock.
   defp claim_bytes(agent, id) do
     case Agent.get(agent, & &1.spent) do
       spent when spent < @describe_max_bytes -> {:ok, @describe_max_bytes - spent}
-      _ -> {:refused, describe_error(id, "describe budget exhausted")}
+      _ -> {:refused, describe_error(id, @budget_spent)}
     end
   catch
-    :exit, _ -> {:refused, describe_error(id, "describe budget exhausted")}
+    :exit, _ -> {:refused, describe_error(id, @budget_spent)}
   end
 
   defp spend(agent, bytes) do

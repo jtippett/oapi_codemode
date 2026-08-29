@@ -11,6 +11,27 @@ defmodule OapiCodemode.ToolsTest do
     def resolve(_, _, _, _), do: {:ok, :none}
   end
 
+  # I2: a registry that counts what goes through it and forwards the rest, so
+  # a test can assert an *ordering* — that a describe the run ledger has
+  # already refused never reaches the registry at all — and not merely the
+  # answer the model got back.
+  defmodule CountingRegistry do
+    use GenServer
+
+    def start_link(target), do: GenServer.start_link(__MODULE__, target)
+
+    def count(server), do: GenServer.call(server, :__count)
+
+    @impl true
+    def init(target), do: {:ok, %{target: target, count: 0}}
+
+    @impl true
+    def handle_call(:__count, _from, state), do: {:reply, state.count, state}
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.target, request), %{state | count: state.count + 1}}
+  end
+
   setup do
     reg = start_supervised!({Registry, name: nil})
     :ok = Registry.register(reg, "petstore", petstore_spec(), %ApiConfig{})
@@ -1123,6 +1144,45 @@ defmodule OapiCodemode.ToolsTest do
       assert third == %{"id" => "createPet", "error" => limit_message(2)}
     end
 
+    # I2: the request path reserves its slot before it dispatches; describe
+    # checks the ledger before it looks anything up, for the same reason. A
+    # run that has spent its calls and keeps describing must cost nothing —
+    # not a registry round trip, not a store read — or the limit funds
+    # exactly the traffic it exists to stop.
+    test "describes past the call limit never reach the registry", %{reg: reg} do
+      {{_ETS, table}, ref} = petstore_spec()
+      counting = Counting.new(table)
+      :ok = Registry.register(reg, "counted", {counting, ref}, %ApiConfig{})
+
+      proxy = start_supervised!({CountingRegistry, reg})
+      opts = [registry: proxy, executor: Mock, resolver: NoneResolver, max_calls: 1]
+
+      Mock.set_response(fn _code, env ->
+        first = env.callbacks.describe.(["counted", "listPets"])
+        spent = CountingRegistry.count(proxy)
+        refused = for _ <- 1..5, do: env.callbacks.describe.(["counted", "getPet"])
+
+        value = %{
+          "first" => first["id"],
+          "refused" => refused,
+          "registry_calls" => CountingRegistry.count(proxy) - spent
+        }
+
+        {:ok, %{value: value, logs: []}}
+      end)
+
+      result = run_search(opts, %{})
+
+      assert result["first"] == "listPets"
+      assert result["registry_calls"] == 0
+
+      assert Enum.map(result["refused"], & &1["error"]) == List.duplicate(limit_message(1), 5)
+      assert Enum.map(result["refused"], & &1["id"]) == List.duplicate("getPet", 5)
+
+      # The one read the budget did allow, and not one more.
+      assert Enum.count(Counting.calls(counting), &match?({:operation, _}, &1)) == 1
+    end
+
     test "the charge is shared across describe calls, not reset per call", %{opts: opts} do
       opts = Keyword.put(opts, :max_calls, 1)
 
@@ -1137,7 +1197,10 @@ defmodule OapiCodemode.ToolsTest do
     end
 
     # A batch of hundreds is the model asking for the whole document back a
-    # slower way: refused whole, before anything is charged or read.
+    # slower way: refused whole, before anything is charged or read. I1: and
+    # refused per id, because an array in always answers an array out — the
+    # model is taught to `.map()` the result and must not have to check
+    # whether it got a list at all.
     test "more than ten ids in one call is refused before any store read", %{reg: reg, opts: opts} do
       {{_ETS, table}, ref} = petstore_spec()
       counting = Counting.new(table)
@@ -1145,7 +1208,12 @@ defmodule OapiCodemode.ToolsTest do
 
       result = describe_result(opts, "counted", List.duplicate("listPets", 11))
 
-      assert result["error"] =~ "at most 10 ids per call, got 11"
+      assert length(result) == 11
+
+      assert Enum.all?(result, fn entry ->
+               entry["id"] == "listPets" and entry["error"] =~ "at most 10 ids per call, got 11"
+             end)
+
       assert Counting.calls(counting) == []
     end
 

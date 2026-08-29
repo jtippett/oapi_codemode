@@ -18,10 +18,21 @@ defmodule OapiCodemode.ResolveParityTest do
   One divergence is permitted, in one direction only. `Deref` walked maps
   only, so a ref needing an array index (`#/x-shared/1/schema`) was
   `$unresolved`; `SpecStore.pointer/4` walks arrays, so `Resolve` resolves
-  it. The comparison accepts `$unresolved` on the old side against anything
-  on the new side **only** for refs that maps-only resolution genuinely could
-  not reach and array-aware resolution can — computed per document, not
-  asserted by hand. Every other position must be equal.
+  it. The comparison licenses `$unresolved` on the old side **only** for refs
+  that maps-only resolution genuinely could not reach and array-aware
+  resolution can — computed per document, not asserted by hand — and even
+  there it demands one specific value, not any value: the ref's target,
+  expanded by `Deref` itself against the same document. "More resolution,
+  never less" is checked, not assumed.
+
+  The fixtures alone would not earn this file's keep: `clean_3_1` writes one
+  `$ref` and `dirty_3_0` three. They are here because a real document's shape
+  is not something a generator thinks of. The work is done by `x_api`
+  (~1,500 ref occurrences, ~560 distinct) and by the generated spec below,
+  which writes every ref shape a document can — into arrays, into `paths`,
+  into unstored component kinds, partway into a component, at a Media Type
+  Object, at the `content` map, at a Path Item, with siblings, dangling,
+  external, and around three kinds of cycle.
   """
 
   use ExUnit.Case, async: true
@@ -63,18 +74,79 @@ defmodule OapiCodemode.ResolveParityTest do
                "#/x-shared/2/schema"
              ]
     end
+
+    # The flavours are spread by arithmetic over 1,250 paths. A stride edited
+    # without arithmetic in mind could take one to zero operations, and the
+    # parity test above would still pass — over a document that no longer
+    # writes the shape. So the shapes are counted, here, once.
+    test "writes every ref shape the comparison exists for" do
+      {:ok, doc} = Parser.parse(synthetic_spec())
+
+      assert Enum.count(doc["paths"], fn {_path, item} -> Map.has_key?(item, "$ref") end) == 10
+      assert map_size(doc["components"]["pathItems"]) == 10
+
+      ops = generated_operations(doc)
+      assert length(ops) == 5_000
+
+      bodies = for op <- ops, body = op["requestBody"], do: body
+      assert Enum.count(bodies, &get_in(&1, ["content", "application/json", "$ref"])) == 10
+      assert Enum.count(bodies, &match?(%{"content" => %{"$ref" => _}}, &1)) == 26
+
+      flavours =
+        for op <- ops, param <- op["parameters"], param["name"] == "flavour", do: param["schema"]
+
+      # A `$ref` with something beside it.
+      assert Enum.count(flavours, &(Map.has_key?(&1, "$ref") and map_size(&1) > 1)) == 20
+
+      refs = flavours |> Enum.flat_map(&List.wrap(&1["$ref"])) |> MapSet.new()
+
+      for expected <- [
+            "#/x-shared/0/schema",
+            "#/x-shared/1/schema",
+            "#/x-shared/2/schema",
+            "#/components/x-extra/Thing",
+            "#/paths/~1p0/get/responses/default",
+            "#/components/schemas/NoSuchSchema",
+            "#/components/schemas/SelfNode",
+            "#/components/schemas/MutualA",
+            "https://elsewhere.example.com/s.json#/Thing"
+          ] do
+        assert MapSet.member?(refs, expected), "no operation writes #{expected}"
+      end
+
+      # Which component these two land on is `rem/2` of the operation index, so
+      # they are matched by shape rather than by name.
+      for pattern <- [
+            ~r{^#/components/examples/Ex\d+/value$},
+            ~r{^#/components/schemas/Top\d+/properties/a$}
+          ] do
+        assert Enum.any?(refs, &(&1 =~ pattern)), "no operation writes #{inspect(pattern)}"
+      end
+    end
   end
 
   ## The comparison
+
+  # Where the licensed refs' targets ride into the dereference. A key no
+  # OpenAPI document would write, and `Normalize` ignores anything but `paths`.
+  @probe_key "x-parity-probe"
 
   # Returns the document's lenient refs, so a caller can assert whether the
   # divergence was in play at all.
   defp assert_parity(raw) do
     {:ok, doc} = Parser.parse(raw)
     lenient = lenient_refs(doc)
-    lenient_set = MapSet.new(lenient)
 
-    was = doc |> Deref.dereference() |> Normalize.operations() |> Map.new(&{&1.id, &1})
+    # The lenient refs' targets are spliced into the document under one extra
+    # key and dereferenced along with everything else: `Deref`'s own walk,
+    # against the same root, so what `Resolve` is held to at a licensed
+    # position is *the target, expanded* — computed here rather than waved
+    # through. One dereference does both jobs, and the extra key is invisible
+    # to `Normalize.operations/1`, which reads `paths`.
+    expanded = doc |> Map.put(@probe_key, probes(doc, lenient)) |> Deref.dereference()
+    expectations = Map.fetch!(expanded, @probe_key)
+
+    was = expanded |> Normalize.operations() |> Map.new(&{&1.id, &1})
     {:ok, decomposed} = Ingest.decompose(raw)
 
     table = ETS.new()
@@ -92,7 +164,7 @@ defmodule OapiCodemode.ResolveParityTest do
         old = Map.fetch!(Map.fetch!(was, id), field)
         new = Map.fetch!(resolved, field)
 
-        if not parity?(old, new, lenient_set) do
+        if not parity?(old, new, expectations) do
           flunk("""
           #{id} diverged on #{field}
 
@@ -107,22 +179,41 @@ defmodule OapiCodemode.ResolveParityTest do
   end
 
   # Equality, with the one licensed asymmetry: where `Deref` gave up on a ref
-  # it could not walk to and `Resolve` can, anything is acceptable on the new
-  # side. Everywhere else, structural equality.
-  defp parity?(%{"$unresolved" => r} = old, new, lenient) when map_size(old) == 1,
-    do: MapSet.member?(lenient, r) or new == old
+  # it could not walk to and `Resolve` can, the new side must hold that ref's
+  # expansion — the one value the old side would have had if its walk had
+  # reached it. A ref with no expectation is not licensed and must be equal.
+  defp parity?(%{"$unresolved" => r} = old, new, expectations) when map_size(old) == 1 do
+    case Map.fetch(expectations, r) do
+      {:ok, expected} -> new == expected
+      :error -> new == old
+    end
+  end
 
-  defp parity?(old, new, lenient) when is_map(old) and is_map(new) do
+  defp parity?(old, new, expectations) when is_map(old) and is_map(new) do
     Map.keys(old) == Map.keys(new) and
-      Enum.all?(old, fn {k, v} -> parity?(v, Map.fetch!(new, k), lenient) end)
+      Enum.all?(old, fn {k, v} -> parity?(v, Map.fetch!(new, k), expectations) end)
   end
 
-  defp parity?(old, new, lenient) when is_list(old) and is_list(new) do
+  defp parity?(old, new, expectations) when is_list(old) and is_list(new) do
     length(old) == length(new) and
-      old |> Enum.zip(new) |> Enum.all?(fn {o, n} -> parity?(o, n, lenient) end)
+      old |> Enum.zip(new) |> Enum.all?(fn {o, n} -> parity?(o, n, expectations) end)
   end
 
-  defp parity?(old, new, _lenient), do: old === new
+  defp parity?(old, new, _expectations), do: old === new
+
+  # Every licensed ref resolves array-aware by construction (`lenient_refs/1`
+  # selected them for it), so the match is total. The target goes in raw and
+  # comes out expanded, with one caveat worth naming: expansion starts from an
+  # empty ref stack here, where `Resolve` reaches the same target with the
+  # enclosing refs on its stack. A licensed ref whose target cycled back
+  # through its own call site would need to be compared in place instead. None
+  # does — cycles here are between components, which `Deref` reached fine.
+  defp probes(doc, lenient) do
+    Map.new(lenient, fn r ->
+      {:ok, target} = Pointer.resolve(doc, r, arrays: true)
+      {r, target}
+    end)
+  end
 
   # The refs a maps-only walk cannot reach and an array-aware walk can — the
   # documented divergence, derived from the document rather than listed.
@@ -173,8 +264,14 @@ defmodule OapiCodemode.ResolveParityTest do
   # rather than a test of parity. One operation in `@flavour_stride` draws a
   # flavour, which still gives each of the twelve twenty independent
   # exercises; the rest reference a component schema.
-  @flavours 12
+  @flavours 13
   @flavour_stride 250
+
+  # How many of the paths are written as Path Item Reference Objects rather
+  # than as path items. Their operations live in `components/pathItems`, four
+  # to a path item as everywhere else, so the operation count and every id are
+  # unchanged by moving them.
+  @ref_path_items 10
 
   defp synthetic_spec do
     :rand.seed(:exsss, {2026, 8, 30})
@@ -210,6 +307,7 @@ defmodule OapiCodemode.ResolveParityTest do
       "parameters" => parameter_components(),
       "requestBodies" => body_components(),
       "responses" => response_components(),
+      "pathItems" => path_item_components(),
       # Not a stored kind: refs into it must go the `pointer/4` way.
       "examples" => example_components(),
       # Dropped entirely at decompose time: same slow path.
@@ -297,11 +395,41 @@ defmodule OapiCodemode.ResolveParityTest do
         do: {"Ex#{n}", %{"summary" => "example #{n}", "value" => %{"type" => "string"}}}
   end
 
+  # The last `@ref_path_items` paths are Reference Objects, and sibling-free
+  # ones: a sibling beside a Path Item `$ref` is the *documented* divergence
+  # (decompose merges it over the target, `Deref` drops it), and this file
+  # asserts agreement. With nothing beside the ref the two rules describe the
+  # same document, which is worth pinning — path-item refs decide which
+  # operations exist at all.
   defp paths do
     for i <- 0..(@paths - 1), into: %{} do
-      {"/p#{i}", Map.new(@methods, fn method -> {method, operation(i, method)} end)}
+      if ref_path_item?(i) do
+        {"/p#{i}", %{"$ref" => "#/components/pathItems/PI#{i}"}}
+      else
+        {"/p#{i}", path_item(i)}
+      end
     end
   end
+
+  defp path_item_components do
+    for i <- 0..(@paths - 1), ref_path_item?(i), into: %{}, do: {"PI#{i}", path_item(i)}
+  end
+
+  defp ref_path_item?(i), do: i >= @paths - @ref_path_items
+
+  # Every operation the document declares, whether its path item is written in
+  # place or referenced.
+  defp generated_operations(doc) do
+    doc["paths"]
+    |> Map.values()
+    |> Enum.map(fn
+      %{"$ref" => "#/components/pathItems/" <> name} -> doc["components"]["pathItems"][name]
+      item -> item
+    end)
+    |> Enum.flat_map(&(&1 |> Map.take(@methods) |> Map.values()))
+  end
+
+  defp path_item(i), do: Map.new(@methods, fn method -> {method, operation(i, method)} end)
 
   defp operation(i, method) do
     slot = rem(i * length(@methods) + Enum.find_index(@methods, &(&1 == method)), @flavour_stride)
@@ -350,21 +478,46 @@ defmodule OapiCodemode.ResolveParityTest do
   defp flavour_schema(11, i),
     do: %{"$ref" => "#/components/schemas/Top#{rem(i, @tops)}/properties/a"}
 
-  defp maybe_put_body(op, method, i) when method in ~w(post put) do
-    body =
-      if rem(i, 2) == 0 do
-        ref("requestBodies", "RB#{rem(i, @bodies)}")
-      else
-        %{
-          "required" => true,
-          "content" => %{"application/json" => %{"schema" => schema_ref(:top)}}
-        }
-      end
+  # A `$ref` with siblings beside it. Both paths drop them — `Deref` replaces
+  # the whole node with the target, and the substitute pass matches on `$ref`
+  # before it walks a map's keys — so the two agree, which is the point of
+  # writing it down.
+  defp flavour_schema(12, i),
+    do: Map.merge(schema_ref(:top), %{"description" => "beside the ref", "title" => "t#{i}"})
 
-    Map.put(op, "requestBody", body)
-  end
+  defp maybe_put_body(op, method, i) when method in ~w(post put),
+    do: Map.put(op, "requestBody", body(i))
 
   defp maybe_put_body(op, _method, _i), do: op
+
+  # A Media Type Object written as a Reference Object: legal, and the shape
+  # that decided bodies are stored verbatim rather than extracted at decompose
+  # time. It resolves through `pointer/4` — one whole-document decode per call
+  # — so it is spread as thinly as the schema flavours.
+  defp body(i) when rem(i, @flavour_stride) == 0 do
+    %{
+      "required" => true,
+      "content" => %{
+        "application/json" => %{
+          "$ref" => "#/components/requestBodies/RB#{rem(i, @bodies)}/content/application~1json"
+        }
+      }
+    }
+  end
+
+  # `content` itself a Reference Object: malformed — OpenAPI has no ref there.
+  # Both paths resolve it and then find no media type to name, so both answer
+  # `"content_type" => nil`; the parity assertion is what says so.
+  defp body(i) when rem(i, 100) == 1,
+    do: %{"required" => true, "content" => ref("requestBodies", "RB#{rem(i, @bodies)}")}
+
+  defp body(i) when rem(i, 2) == 0, do: ref("requestBodies", "RB#{rem(i, @bodies)}")
+
+  defp body(_i),
+    do: %{
+      "required" => true,
+      "content" => %{"application/json" => %{"schema" => schema_ref(:top)}}
+    }
 
   defp maybe_put_security(op, i) when rem(i, 7) == 0,
     do: Map.put(op, "security", [%{"apiKeyAuth" => ["scope#{rem(i, 3)}"]}])

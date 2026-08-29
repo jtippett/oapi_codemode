@@ -1,7 +1,9 @@
 defmodule OapiCodemode.ResolveTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias OapiCodemode.{Ingest, Resolve, SpecStore}
+  alias OapiCodemode.Ingest.{Deref, Normalize, Parser}
   alias OapiCodemode.SpecStore.ETS
 
   # A store wrapper that records every component and pointer read, so tests
@@ -132,7 +134,21 @@ defmodule OapiCodemode.ResolveTest do
           "operationId": "mediaRef",
           "requestBody": {
             "required": true,
-            "content": { "application/json": { "$ref": "#/components/schemas/Widget" } }
+            "content": {
+              "application/json": {
+                "$ref": "#/components/requestBodies/WidgetBody/content/application~1json"
+              }
+            }
+          },
+          "responses": { "200": { "description": "ok" } }
+        }
+      },
+      "/content": {
+        "post": {
+          "operationId": "contentRef",
+          "requestBody": {
+            "required": true,
+            "content": { "$ref": "#/components/requestBodies/WidgetBody" }
           },
           "responses": { "200": { "description": "ok" } }
         }
@@ -447,13 +463,14 @@ defmodule OapiCodemode.ResolveTest do
     end
   end
 
-  describe "documented divergence from Deref" do
-    # `Normalize.extract_body/1` runs at decompose time on the raw body, so a
-    # Reference Object standing in for a Media Type Object is read for a
-    # `schema` key it does not have and the body's schema is lost from the
-    # stored row. Read-time resolution cannot recover what was never stored.
-    # `Deref` inlined the media object first, so the old path kept the schema.
-    test "a $ref in place of a Media Type Object loses the body schema", %{
+  describe "bodies whose refs stand in odd places" do
+    # The shape that made bodies worth storing verbatim. A Reference Object
+    # in place of a Media Type Object is legal, and extraction used to run at
+    # decompose time on the unresolved node — reading the ref for a `schema`
+    # key it does not have, so the body's schema was lost from the stored row
+    # for good. The node is now stored as written, resolved, and only then
+    # extracted, which is the order `Deref` had: the two paths agree.
+    test "a $ref in place of a Media Type Object keeps the body schema", %{
       store: store,
       ref: ref
     } do
@@ -462,9 +479,69 @@ defmodule OapiCodemode.ResolveTest do
       assert op.request_body == %{
                "required" => true,
                "content_type" => "application/json",
+               "schema" => widget_schema()
+             }
+
+      assert op.request_body == deref_body("mediaRef")
+    end
+
+    # The documented behaviour change (`Resolve`'s moduledoc), on a document
+    # OpenAPI forbids: no Reference Object may stand where the map of media
+    # types belongs. Extraction used to report the resolved body object's own
+    # first key — `"content"` — as the request's `Content-Type`. Nothing can
+    # tell what the author meant, so nothing names a media type now; and
+    # because both paths run the same `extract_body/1` over the same resolved
+    # value, they agree on that.
+    test "a $ref where the map of media types belongs names no content type", %{
+      store: store,
+      ref: ref
+    } do
+      assert {:ok, op} = Resolve.operation(store, ref, "contentRef", for: :request)
+
+      assert op.request_body == %{
+               "required" => true,
+               "content_type" => nil,
                "schema" => nil
              }
+
+      assert op.request_body == deref_body("contentRef")
     end
+  end
+
+  describe "the two modes" do
+    # The budget property the per-section fetch order exists for: whatever a
+    # `:describe` read spends on responses, it charged for parameters and the
+    # request body first, in the same order and against the same table a
+    # `:request` read would have. So asking for more can never return less of
+    # what a request needs — at any budget, including the ones that truncate.
+    property "resolve parameters and the request body identically", %{store: store, ref: ref} do
+      check all(
+              op_id <- member_of(~w(createWidget oddRefs mediaRef contentRef listNodes)),
+              budget <- one_of([integer(0..1_500), constant(:infinity)])
+            ) do
+        assert {:ok, request} =
+                 Resolve.operation(store, ref, op_id, for: :request, max_bytes: budget)
+
+        assert {:ok, describe} =
+                 Resolve.operation(store, ref, op_id, for: :describe, max_bytes: budget)
+
+        assert Map.delete(describe, :responses) == request
+      end
+    end
+  end
+
+  # The old path's answer for one operation: dereference the whole document at
+  # ingest, then extract. Computed from `Deref` rather than written out, so
+  # what is asserted is the two paths' agreement (or their one documented
+  # disagreement), not a copy of what the old path once did.
+  defp deref_body(op_id) do
+    {:ok, doc} = Parser.parse(@spec_json)
+
+    doc
+    |> Deref.dereference()
+    |> Normalize.operations()
+    |> Enum.find(&(&1.id == op_id))
+    |> Map.fetch!(:request_body)
   end
 
   # One operation whose parameters name `count` distinct schema components, so

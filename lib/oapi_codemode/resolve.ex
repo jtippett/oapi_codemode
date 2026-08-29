@@ -120,18 +120,11 @@ defmodule OapiCodemode.Resolve do
 
   ## Known divergences from `Deref`
 
-  Three, all of them on documents `Deref` handled worse or on documents that
-  are malformed:
+  Two, both on documents `Deref` handled worse:
 
     * `pointer/4` walks arrays (RFC 6901), which `Deref`'s maps-only walk
       never did, so a ref like `#/x-shared/1/schema` resolves here and was
       `$unresolved` before. More resolution, never less.
-    * `extract_body/1` declines to name a media type when `content`'s keys
-      are not media types — which happens only when a Reference Object stood
-      where the map of media types belongs, a thing OpenAPI forbids. `Deref`
-      inlined that ref and the extraction then reported the target's first
-      key (`"content"`, `"schema"`) as the `Content-Type`. We would rather
-      hand a caller `nil` than a header the document never wrote.
     * Path Item `$ref`s are resolved at decompose time, and by different
       rules: `Ingest.resolve_path_items/1` *merges* the ref node's siblings
       over the target (OpenAPI 3.1 lets `summary`/`description` sit beside
@@ -142,6 +135,14 @@ defmodule OapiCodemode.Resolve do
       3.0's on the old one — and a cyclic path-item chain ends up
       `$unresolved` rather than `$circular`. Nothing to fix here: the refs
       that decide which operations exist cannot be a read-time question.
+
+  One thing both paths now do differently from the pipeline they replace, and
+  therefore diverge from together: `extract_body/1` declines to name a media
+  type when `content`'s keys are not media types, which happens only when a
+  Reference Object stood where the map of media types belongs — a thing
+  OpenAPI forbids. Extraction used to report the resolved target's own first
+  key (`"content"`, `"schema"`) as the `Content-Type`; `nil` is better than a
+  header the document never wrote.
   """
 
   alias OapiCodemode.{Ingest, Operation, Pointer, SpecStore}

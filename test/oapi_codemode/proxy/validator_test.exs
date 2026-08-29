@@ -121,6 +121,25 @@ defmodule OapiCodemode.Proxy.ValidatorTest do
     assert msg =~ "request body"
   end
 
+  # A `request_body` with no `schema` key at all: the operation came straight
+  # from a store, so the field still holds the document's own `requestBody`
+  # node, or read-time extraction found no media type to take a schema from.
+  # Guardrail, not firewall: nothing to check is not a reason to refuse.
+  test "a body with no schema to check against is allowed through" do
+    op = %Operation{
+      id: "op",
+      method: "post",
+      path: "/x",
+      segments: ["x"],
+      request_body: %{
+        "required" => true,
+        "content" => %{"application/json" => %{"schema" => %{"type" => "object"}}}
+      }
+    }
+
+    assert :ok = Validator.validate(op, %{query: %{}, body: %{"anything" => true}})
+  end
+
   # I5: path parameters (types/enums), bound from the matcher, are now
   # validated. Header/cookie params remain intentionally unvalidated (v1
   # scope — see moduledoc).

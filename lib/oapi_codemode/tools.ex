@@ -189,10 +189,7 @@ defmodule OapiCodemode.Tools do
 
     # Design §2: a search run is metered like an execute run — `describe`
     # charges the same ledger, so `:max_calls` bounds store reads here too.
-    # Unlinked and stopped in an `after`, for the reasons in `execute/3`.
-    {:ok, ledger} = Agent.start(&new_ledger/0)
-
-    try do
+    with_ledger(fn ledger ->
       env = %{
         globals: %{"__oapi_specs_json" => specs_json(metas)},
         callbacks: %{describe: describe_callback(registry, names, opts, ledger)}
@@ -202,9 +199,7 @@ defmodule OapiCodemode.Tools do
         {:ok, %{value: value}} -> Result.encode(value, max_tokens(opts))
         {:error, reason} -> {:error, elem(normalize_error(reason), 0)}
       end
-    after
-      safe_stop(ledger)
-    end
+    end)
   end
 
   # M5: a model that emits the tool call with no arguments (or a typo'd key)
@@ -442,18 +437,10 @@ defmodule OapiCodemode.Tools do
     registry = Keyword.fetch!(opts, :registry)
     metas = registry |> Registry.sandbox_meta() |> allowed(host_ctx)
 
-    # I1: unlinked, so a late Agent crash can't propagate into the host's
-    # caller process, and stopped in an `after` so no execute path — raise,
-    # error, timeout — can leak it. Slots are reserved before dispatch so
-    # concurrent callbacks (an executor that dispatches them in parallel
-    # Tasks, as Deno does) cannot race past :max_calls.
-    {:ok, calls} = Agent.start(&new_ledger/0)
-
-    try do
-      do_execute(code, host_ctx, opts, registry, metas, calls)
-    after
-      safe_stop(calls)
-    end
+    # Slots are reserved before dispatch so concurrent callbacks (an executor
+    # that dispatches them in parallel Tasks, as Deno does) cannot race past
+    # :max_calls.
+    with_ledger(fn calls -> do_execute(code, host_ctx, opts, registry, metas, calls) end)
   end
 
   defp execute(_args, _host_ctx, _opts), do: {:error, "missing required argument: code"}
@@ -617,6 +604,23 @@ defmodule OapiCodemode.Tools do
   # `entries` is the execute call log, `spent` the bytes `describe` has
   # resolved. One Agent per run, whichever tool it is.
   defp new_ledger, do: %{reserved: 0, entries: [], spent: 0}
+
+  # I1: the ledger's whole lifetime, in one place because search and execute
+  # want the identical arrangement. Unlinked, so a late Agent crash can't
+  # propagate into the host's caller process, and stopped in an `after` so no
+  # path out of `fun` — a return, a raise, a timeout — leaks it. Being
+  # unlinked, an Agent does outlive a *brutally* killed run (`Process.exit/2`
+  # with `:kill` on the caller skips the `after`); accepted, since the
+  # alternative wires a metering detail into the host's tool loop.
+  defp with_ledger(fun) do
+    {:ok, ledger} = Agent.start(&new_ledger/0)
+
+    try do
+      fun.(ledger)
+    after
+      safe_stop(ledger)
+    end
+  end
 
   defp reserve_call(_agent, :infinity), do: :dispatch
 

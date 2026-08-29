@@ -603,7 +603,10 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
       decomposed = decompose!(json(spec))
       operation = op(decomposed, "getThing")
 
-      assert %{"name" => nil, "in" => nil, "required" => false} in operation.param_index
+      # Dropped where the row is built, not on the way out: `param_index` is
+      # already the filtered list, so `index_entry/1` stays a pure projection
+      # and a store can hand `param_index` straight back.
+      refute Enum.any?(operation.param_index, &is_nil(&1["name"]))
       assert %{"$ref" => "#/components/parameters/Missing"} in operation.parameters
 
       assert Ingest.index_entry(operation)["params"] == [

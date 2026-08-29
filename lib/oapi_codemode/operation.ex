@@ -2,12 +2,20 @@ defmodule OapiCodemode.Operation do
   @moduledoc """
   One HTTP operation extracted from a spec, ready for matching and validation.
 
-  `param_index` is the `{name, in, required}` identity of each entry in
-  `parameters`, in the same order. It exists because `parameters` may hold
+  `param_index` is the `{name, in, required}` identity of the entries in
+  `parameters`, in their order. It exists because `parameters` may hold
   Reference Objects: matching, the slim search index and the path/operation
   parameter merge all need the identity without paying for the referenced
   schema, so the identity is resolved once at decompose time and the `$ref`
   itself is kept.
+
+  It is not positionally aligned with `parameters`, and deliberately: a
+  parameter whose identity could not be resolved — a dangling `$ref` — has
+  no entry here at all, because a name nobody can read is nothing to search
+  for or match on. `parameters` still carries its `$ref` verbatim. So
+  `param_index` is exactly what the slim index publishes (see
+  `OapiCodemode.Ingest.index_entry/1`), which is what lets a spec store
+  persist it and hand it back unfiltered.
 
   `request_body` is the operation's `requestBody` node exactly as the
   document wrote it, refs intact — a Request Body Object, or a Reference

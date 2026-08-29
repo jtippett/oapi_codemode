@@ -42,10 +42,6 @@ defmodule OapiCodemode.Proxy.Matcher do
     end
   end
 
-  # Ranks candidates so first-match no longer depends on caller list order:
-  # fewer {:param, _} segments wins (a literal beats a template of the same
-  # shape); tie-break on the position of the first param — later wins,
-  # i.e. the route with the longer literal prefix.
   @doc """
   The ids of the #{@max_suggestions} operations whose ids are nearest
   `op_id` by Jaro distance, nearest first.
@@ -63,6 +59,10 @@ defmodule OapiCodemode.Proxy.Matcher do
     |> Enum.map(& &1.id)
   end
 
+  # Ranks candidates so first-match no longer depends on caller list order:
+  # fewer {:param, _} segments wins (a literal beats a template of the same
+  # shape); tie-break on the position of the first param — later wins,
+  # i.e. the route with the longer literal prefix.
   defp specificity(op) do
     param_count = Enum.count(op.segments, &match?({:param, _}, &1))
 

@@ -102,7 +102,10 @@ defmodule OapiCodemode.SpecStore do
     operation (~1 KB): enough to find it and to see what it takes, never
     its schemas. `param_index` is the `{name, in, required}` identity of
     each parameter, resolved at decompose time so the index costs no ref
-    walking.
+    walking — and already filtered there, so a store persists it and hands
+    it back rather than deciding anything about it (a parameter whose
+    identity could not be resolved has no entry; see
+    `OapiCodemode.Operation`).
 
     The JSON shape is `OapiCodemode.Ingest.index_entry/1`'s and is not
     restated here: `from_operation/1` goes through it, and `index_entry/1`

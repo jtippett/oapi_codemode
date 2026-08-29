@@ -104,7 +104,7 @@ defmodule OapiCodemode.Ingest.Normalize do
         description: string_or_nil(op["description"]),
         tags: op["tags"] |> list_or_empty() |> Enum.filter(&is_binary/1),
         parameters: parameters,
-        param_index: Enum.map(parameters, &param_identity(&1, spec)),
+        param_index: param_index(parameters, spec),
         request_body: request_body(op["requestBody"], body_mode),
         responses: map_or_nil(op["responses"]),
         deprecated: op["deprecated"] === true,
@@ -163,6 +163,30 @@ defmodule OapiCodemode.Ingest.Normalize do
       end)
 
     kept_path_level ++ op_params
+  end
+
+  # A parameter whose identity could not be resolved — a `$ref` that dangles,
+  # or hops past the limit — is left out. Its name and location are
+  # unknowable, so it is nothing the model can search for and nothing the
+  # proxy can match on; an entry of nulls would only claim the operation takes
+  # a parameter nobody can name. The `$ref` itself stays verbatim in
+  # `parameters`, so a document that later resolves loses nothing.
+  #
+  # The filter lives here rather than in `Ingest.index_entry/1` so that
+  # `param_index` is *already* what the index carries: a store persists this
+  # list and hands it back, and a store that selects it straight out of its own
+  # table is conformant without knowing the rule exists. `index_entry/1` stays
+  # a pure projection of the row (`SpecStoreCase` pins both ends).
+  #
+  # Both keys are required, not just `name`: a parameter with a name and no
+  # `in` cannot be located either. `""` is truthy in Elixir, deliberately so —
+  # an empty name is a name the document actually wrote, and dropping it would
+  # be policy about a legal-if-silly document rather than about an unknowable
+  # identity.
+  defp param_index(parameters, spec) do
+    parameters
+    |> Enum.map(&param_identity(&1, spec))
+    |> Enum.filter(&(&1["name"] && &1["in"]))
   end
 
   defp param_key(param, root) do

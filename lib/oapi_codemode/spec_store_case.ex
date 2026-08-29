@@ -46,8 +46,21 @@ defmodule OapiCodemode.SpecStoreCase do
   `decompose → put → meta/index/operation/components` round-trip, `put` of
   a known hash, a bumped `decomposer_version` coexisting with the old
   projection, concurrent `put` of the same hash, `pointer/4`'s byte budget
-  and its array walk, missing component names absent rather than fatal, and
-  `:not_found` for an unknown ref or operation id.
+  and its array walk, missing component names absent rather than fatal,
+  `:not_found` for an unknown ref or operation id, and the one filtering
+  rule a store must *not* apply itself:
+
+  > #### Decompose owns the parameter filter {: .neutral}
+  >
+  > The fixture's `listWidgets` declares two parameter `$ref`s, one of
+  > which dangles. `OapiCodemode.Ingest.Normalize` drops the unreadable
+  > identity when it builds the row, so the `param_index` a store is
+  > handed is *already* what the slim index publishes:
+  > `OapiCodemode.Ingest.index_entry/1` is a pure projection of the row.
+  > A store persists `param_index` and hands it back — `select … ,
+  > param_index` is conformant, and a store that instead re-derives the
+  > list from `parameters` (which keeps both refs verbatim) fails the
+  > index test here rather than surprising a caller downstream.
 
   What is *not* covered here, and has to be covered by the store:
 
@@ -115,7 +128,11 @@ defmodule OapiCodemode.SpecStoreCase do
           assert summary.tags == ["widgets"]
 
           # `param_index` is the identity of a *referenced* parameter,
-          # resolved at decompose time.
+          # resolved at decompose time. `listWidgets` declares two parameter
+          # refs and one of them dangles, so this also pins the exclusion:
+          # decompose drops the identity nobody can read, a store persists
+          # what it was handed and hands it back — it does not re-derive the
+          # list from `parameters`, which still carries both refs.
           assert summary.param_index == [
                    %{"name" => "limit", "in" => "query", "required" => true}
                  ]
@@ -167,7 +184,19 @@ defmodule OapiCodemode.SpecStoreCase do
                  }
 
           assert {:ok, %Operation{} = list} = SpecStore.operation(store, ref, "listWidgets")
-          assert list.parameters == [%{"$ref" => "#/components/parameters/Limit"}]
+
+          # Both refs, the dangling one included: `parameters` is the
+          # document's own list, kept whatever it points at, so a document
+          # that later resolves loses nothing. Only `param_index` — the
+          # identity list — drops it (see the index test above).
+          assert list.parameters == [
+                   %{"$ref" => "#/components/parameters/Limit"},
+                   %{"$ref" => "#/components/parameters/Nowhere"}
+                 ]
+
+          assert list.param_index == [
+                   %{"name" => "limit", "in" => "query", "required" => true}
+                 ]
 
           assert list.responses == %{
                    "200" => %{
@@ -423,7 +452,9 @@ defmodule OapiCodemode.SpecStoreCase do
   The suite's fixture document, decomposed.
 
   Small but not simple: a referenced parameter (so `param_index` has to be
-  identity-resolved), a `requestBody` written as a Reference Object, a second
+  identity-resolved) beside a parameter `$ref` that dangles (so the index a
+  store hands back is the filtered one), a `requestBody` written as a
+  Reference Object, a second
   `requestBody` whose *media type object* is a Reference Object (the two
   shapes a store has to keep verbatim rather than extract from), refs into
   `components` from a response, a document-level security requirement and a
@@ -473,7 +504,10 @@ defmodule OapiCodemode.SpecStoreCase do
             "operationId": "listWidgets",
             "summary": "List widgets",
             "tags": ["widgets"],
-            "parameters": [{ "$ref": "#/components/parameters/Limit" }],
+            "parameters": [
+              { "$ref": "#/components/parameters/Limit" },
+              { "$ref": "#/components/parameters/Nowhere" }
+            ],
             "responses": {
               "200": {
                 "description": "ok",

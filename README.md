@@ -146,7 +146,10 @@ store = {OapiCodemode.SpecStore.ETS, MyApp.SpecTable.table()}
 A registration holds no spec bytes: the registry reads `meta/2` and
 `index/2` once and reads each operation from the store per request. Hosts
 with their own storage implement the `OapiCodemode.SpecStore` behaviour and
-register refs into it.
+register refs into it. (The one exception is `ingest_and_register/4`, the
+convenience path: with no store of your own it puts the document into an
+ETS table the registry owns, so those bytes do live in the registry
+process. It collects a projection once no binding references it.)
 
 `register/4` takes the same config options as `ingest_and_register/4` (see
 [Registration options](#registration-options)) and returns
@@ -316,11 +319,13 @@ No metadata field ever carries a credential.
 - `:policy` — `:read_only` (default; the proxy rejects anything but
   GET/HEAD at the request level, whatever the host's own gating believes)
   or `:all`.
-- `:max_calls` — intercepted `request()` calls allowed per execute run,
-  default `100`, `:infinity` to disable. Calls past the limit come back to
-  the sandbox as an error payload and only the first refusal is logged, so
-  the call log stays bounded. This is the executor-independent bound on a
-  guest that loops over cheap calls.
+- `:max_calls` — host round trips allowed per run, default `100`,
+  `:infinity` to disable: intercepted `request()` calls in an execute run,
+  and `describe()` calls in a search run, which read the store and are
+  metered the same way. Calls past the limit come back to the sandbox as an
+  error payload; in an execute run only the first refusal is logged, so the
+  call log stays bounded. This is the executor-independent bound on a guest
+  that loops over cheap calls.
 - `:timeout` — sandbox timeout in ms, default `30_000`. What it *means* is
   the executor's business: a wall-clock deadline under `Executor.Deno`, a
   JS compute budget under `Executor.SafeJS`.
@@ -331,9 +336,10 @@ No metadata field ever carries a credential.
   below.
 
 Descriptions are a snapshot of registry state at the moment `tools/1` is
-called: register or unregister an API afterwards and you must re-emit the
-tools, or the model is told about a surface that no longer exists. (The
-handlers re-read the registry per call, so they stay correct either way.)
+called: register an API — or re-register one under a different ref —
+afterwards and you must re-emit the tools, or the model is told about a
+surface that no longer matches. (The handlers re-read the registry per call,
+so they stay correct either way.)
 
 The second argument to a handler, `host_ctx`, is a map that may carry:
 

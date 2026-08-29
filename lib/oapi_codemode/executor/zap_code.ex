@@ -204,8 +204,17 @@ defmodule OapiCodemode.Executor.ZapCode do
       # the callback returns enters the sandbox exactly as JSON data would
       # (atom keys become strings, non-JSON terms fail here as a structured
       # error instead of surprising the guest).
-      {:ok, fun} -> {:ok, fun.(args) |> Jason.encode!() |> Jason.decode!()}
-      :error -> {:error, "#{fn_name} is not available for this run"}
+      {:ok, fun} ->
+        {:ok, fun.(args) |> Jason.encode!() |> Jason.decode!()}
+
+      # Unreachable in practice: `run/3` starts the VM with
+      # `functions: Map.keys(hosts)`, so the only names the guest can call
+      # are the ones this map holds. Kept because the two would have to be
+      # wired the same way forever for that to hold, and a mismatch should
+      # read as a refusal to the guest rather than a FunctionClauseError
+      # crossing the callback boundary.
+      :error ->
+        {:error, "#{fn_name} is not available for this run"}
     end
   rescue
     e -> {:error, Exception.message(e) |> String.split("\n") |> hd()}

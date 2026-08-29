@@ -27,7 +27,7 @@ not repeated here. Host-side facts below are a cache of a 2026-08-16
 exploration; verify module names against the live code.
 
 Whenever this integration surfaces friction with the library, append an entry
-to `FEEDBACK.md` in the library repo (`~/Desktop/elixir/general_api_client`)
+to `FEEDBACK.md` in the library repo (`~/Desktop/lib/oapi_codemode`)
 as you go. That log drives the library's release passes.
 
 ## Why gentility is the interesting host

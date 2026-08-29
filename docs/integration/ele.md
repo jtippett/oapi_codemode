@@ -1,5 +1,26 @@
 # Integrating oapi_codemode into ele
 
+> **Superseded in 0.5.0 — read this note before following any step below.**
+> This guide was written against 0.4.0, whose ingest dereferenced a whole
+> document into an `%OapiCodemode.Artifact{}` that the host cached and handed
+> to `register/4`. That type is gone. 0.5.0 binds a *store*:
+> `OapiCodemode.Ingest.decompose/1` takes a document apart into rows,
+> `OapiCodemode.SpecStore.put/2` stores them and returns a
+> `ref = {spec_id, decomposer_version}`, and registration is
+> `OapiCodemode.register(registry, name, {store, ref}, config_opts)` — a
+> binding, so the registry holds no spec bytes and each request resolves only
+> the operation it is about to send. The specs the sandbox sees are no longer
+> "the dereferenced specs as data": `search_apis` splices a slim index
+> (id, method, path, summary, tags, params) and the model calls
+> `specs.<api>.describe(ids)` for the detail it wants, metered against
+> `:max_calls`. A host with its own storage implements the
+> `OapiCodemode.SpecStore` behaviour and is held to
+> `OapiCodemode.SpecStoreCase`. `ingest_and_register/4` is unchanged from the
+> outside and remains the one-call path for a small spec. Everything about
+> scoping, credentials, tool naming and deployment still holds. Full detail:
+> `CHANGELOG.md` and `OapiCodemode.SpecStore`. This file gets a full rewrite;
+> until then treat every `%Artifact{}` below as `{store, ref}`.
+
 Guide for a session working in the ele repo (`elephants-labs/ele-core`,
 locally `~/Desktop/elephants/ele`). It assumes ele context but zero
 oapi_codemode context. Library contracts below are a cache of the code as of
@@ -8,7 +29,7 @@ README are the source of truth; verify against them if anything looks off.
 
 Whenever this integration surfaces friction with the library — a bug, a
 missing affordance, a doc that lied — append an entry to `FEEDBACK.md` in the
-library repo (`~/Desktop/elixir/general_api_client`). That log drives the
+library repo (`~/Desktop/lib/oapi_codemode`). That log drives the
 library's release passes. Do this as you go, not at the end.
 
 ## What the library gives you

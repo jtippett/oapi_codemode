@@ -35,6 +35,14 @@
 - `Operation` gained `description`, `responses`, `deprecated` and
   `param_index`. `request_body` is now a union: either a `$ref` map kept
   verbatim for lazy resolution, or the extracted media-type shape.
+- `param_index` is filtered where the row is built, not where the index is
+  projected: a parameter whose identity could not be resolved — a dangling
+  `$ref`, a chain past the hop limit — has no entry, so `param_index` is
+  exactly what the slim index publishes and `Ingest.index_entry/1` is a pure
+  projection of the operation row. A store persists `param_index` and hands it
+  back; it decides nothing about it. It is therefore no longer positionally
+  aligned with `parameters`, which still carries every `$ref` verbatim.
+  `OapiCodemode.SpecStoreCase` pins both ends.
 - **Behaviour change on malformed input.** Decomposition applies `Normalize`'s
   scalar coercions throughout, which slightly changes what ingesting does with
   a document that lies about its types: a non-string `operationId`

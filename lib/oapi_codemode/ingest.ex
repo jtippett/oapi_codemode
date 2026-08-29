@@ -68,12 +68,12 @@ defmodule OapiCodemode.Ingest do
   ingest are the bytes actually spliced. Two independent copies of this
   shape would let the cap enforced here guard a number nobody sees.
 
-  A parameter whose identity could not be resolved — a `$ref` that dangles,
-  or hops past the limit — is left out. Its name and location are unknowable,
-  so it is nothing the model can search for and nothing the proxy can match
-  on; an entry of three nulls would only claim the operation takes a
-  parameter nobody can name. The stored `parameters` list still carries the
-  `$ref` verbatim, so a document that later resolves loses nothing.
+  A pure projection of the operation row: every value here is a field of
+  `%OapiCodemode.Operation{}` as stored, under the key the sandbox reads it
+  by. Nothing is filtered or recomputed on the way out — a parameter whose
+  identity could not be resolved is already absent from `param_index`, which
+  `OapiCodemode.Ingest.Normalize` decided when it built the row. That is
+  what lets a store persist `param_index` and hand it straight back.
   """
   @spec index_entry(Operation.t()) :: map()
   def index_entry(%Operation{} = op) do
@@ -83,7 +83,7 @@ defmodule OapiCodemode.Ingest do
       "path" => op.path,
       "summary" => op.summary,
       "tags" => op.tags,
-      "params" => Enum.filter(op.param_index, & &1["name"])
+      "params" => op.param_index
     }
   end
 

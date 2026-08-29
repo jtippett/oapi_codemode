@@ -18,9 +18,18 @@ defmodule OapiCodemode.SpecStoreCase do
   can build it there.
 
   This module brings `ExUnit.Case` in with the options passed to `use`. A
-  repo whose own case module (`DataCase` and friends) does the same should
-  reproduce that setup in `store_fixture/0` or a local `setup` block rather
-  than `use` both.
+  store whose repo has its own case module can compose the two — the outer
+  template's `setup` still runs, and its helpers are still in scope:
+
+      defmodule MyApp.SpecStore.EctoConformanceTest do
+        use MyApp.DataCase, async: false
+        use OapiCodemode.SpecStoreCase
+
+        defp store_fixture, do: {MyApp.SpecStore.Ecto, MyApp.Repo}
+      end
+
+  Put the `ExUnit.Case` options (`async:`) on the outer `use`, which is the
+  one that registers the case; the inner `use` then joins it.
 
   Two things the suite asks of an implementation that are easy to miss:
 
@@ -39,6 +48,22 @@ defmodule OapiCodemode.SpecStoreCase do
   projection, concurrent `put` of the same hash, `pointer/4`'s byte budget
   and its array walk, missing component names absent rather than fatal, and
   `:not_found` for an unknown ref or operation id.
+
+  What is *not* covered here, and has to be covered by the store:
+
+    * **A real `put/2` race.** Under a shared `Ecto` sandbox the eight
+      concurrent puts all borrow one connection, so they serialise and the
+      second putter reads the first one's committed rows. That checks the
+      idempotent path; it does not reach the unique-hash-violation-then-
+      re-read path, which needs genuinely simultaneous transactions —
+      `Ecto.Adapters.SQL.Sandbox.unboxed_run/2`, or per-task connection
+      ownership. An `Ecto` store owes its own race test.
+    * **Stale-projection rebuild.** "The spec is there but the projection
+      is missing, so build it on demand" is unreachable through this
+      surface: `put/2` is the only writer and it always writes both. A
+      store that can end up in that state — a migration that drops
+      projections, an `index_bytes` backfill — has to reach behind its own
+      API to set it up, so the test belongs with the store.
   """
 
   use ExUnit.CaseTemplate
@@ -76,8 +101,10 @@ defmodule OapiCodemode.SpecStoreCase do
           assert {:ok, index} = SpecStore.index(store, ref)
           assert Enum.all?(index, &match?(%OperationSummary{}, &1))
 
-          assert index |> Enum.map(& &1.id) |> Enum.sort() ==
-                   ["createWidget", "deleteWidget", "listWidgets"]
+          # Document order, not alphabetical and not whatever order the rows
+          # come back in: the fixture's operations are `get /widgets`,
+          # `post /widgets`, `delete /widgets/{id}`, and `index/2` says so.
+          assert Enum.map(index, & &1.id) == ["listWidgets", "createWidget", "deleteWidget"]
 
           summary = Enum.find(index, &(&1.id == "listWidgets"))
           assert summary.method == "get"
@@ -309,15 +336,18 @@ defmodule OapiCodemode.SpecStoreCase do
         test "every read of an unknown spec id is not_found" do
           store = store_fixture()
           {:ok, _ref} = SpecStore.put(store, decomposed())
-          ref = unknown_spec_ref()
 
-          assert {:error, :not_found} = SpecStore.meta(store, ref)
-          assert {:error, :not_found} = SpecStore.index(store, ref)
-          assert {:error, :not_found} = SpecStore.operation(store, ref, "listWidgets")
-          assert {:error, :not_found} = SpecStore.components(store, ref, [{"schemas", "Widget"}])
+          for ref <- unknown_spec_refs() do
+            assert {:error, :not_found} = SpecStore.meta(store, ref)
+            assert {:error, :not_found} = SpecStore.index(store, ref)
+            assert {:error, :not_found} = SpecStore.operation(store, ref, "listWidgets")
 
-          assert {:error, :not_found} =
-                   SpecStore.pointer(store, ref, "#/components/schemas/Widget", 100_000)
+            assert {:error, :not_found} =
+                     SpecStore.components(store, ref, [{"schemas", "Widget"}])
+
+            assert {:error, :not_found} =
+                     SpecStore.pointer(store, ref, "#/components/schemas/Widget", 100_000)
+          end
         end
 
         test "a version the store has no projection for is not_found" do
@@ -434,16 +464,30 @@ defmodule OapiCodemode.SpecStoreCase do
     """
   end
 
-  @doc "The same document with its keys in a different order — same hash."
+  @doc "The same document with every object's keys reversed, and reformatted — same hash."
   @spec reordered_spec() :: String.t()
   def reordered_spec do
-    decoded = Jason.decode!(spec())
-
-    decoded
-    |> Enum.sort_by(fn {key, _value} -> key end, :desc)
-    |> Map.new()
+    spec()
+    |> Jason.decode!(objects: :ordered_objects)
+    |> reverse_object_keys()
     |> Jason.encode!(pretty: true)
   end
+
+  # A plain decode → encode has nothing to reorder: a map holds no order, so
+  # whatever order it encodes in is the only one it can produce, and sorting
+  # its pairs first is a no-op. `Jason.OrderedObject` does keep the document's
+  # order and encodes back in it, so reversing at every level is a document
+  # whose bytes are genuinely ordered differently, nesting included. Arrays
+  # keep their order — reversing those would change what the document says.
+  defp reverse_object_keys(%Jason.OrderedObject{values: values}) do
+    values = for {key, value} <- Enum.reverse(values), do: {key, reverse_object_keys(value)}
+    %Jason.OrderedObject{values: values}
+  end
+
+  defp reverse_object_keys(values) when is_list(values),
+    do: Enum.map(values, &reverse_object_keys/1)
+
+  defp reverse_object_keys(value), do: value
 
   @doc """
   A `%Decomposed{}` as a bumped decomposer would have produced it.
@@ -467,11 +511,22 @@ defmodule OapiCodemode.SpecStoreCase do
     %{decomposed | operations: operations, projection: projection}
   end
 
-  @doc "A ref no store can hold: a hash-shaped id of a document nobody put."
-  @spec unknown_spec_ref() :: OapiCodemode.SpecStore.ref()
-  def unknown_spec_ref do
-    {:crypto.hash(:sha256, "no such document") |> Base.encode16(case: :lower),
-     Ingest.decomposer_version()}
+  @doc """
+  Refs no store can hold, in two shapes.
+
+  The first is hash-shaped — a document nobody put, which is what a stale
+  registry entry looks like. The second is nothing like an id any store
+  issues, because a ref arrives from outside and a store that casts its ids
+  has to fail the cast softly: `{:error, :not_found}`, not an
+  `Ecto.Query.CastError` from the query planner.
+  """
+  @spec unknown_spec_refs() :: [OapiCodemode.SpecStore.ref()]
+  def unknown_spec_refs do
+    [
+      {:crypto.hash(:sha256, "no such document") |> Base.encode16(case: :lower),
+       Ingest.decomposer_version()},
+      {{:garbage, 42}, Ingest.decomposer_version()}
+    ]
   end
 
   defp index_bytes(operations) do

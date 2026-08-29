@@ -10,17 +10,20 @@ defmodule OapiCodemode.SpecStore.ETS do
   Rows are tagged tuples in one `:set`, so every read is a key lookup:
 
       {{:canonical, spec_id}, binary}          # the evidence, shared by versions
-      {{:meta, ref}, %Meta{}}                  # written last: the commit marker
-      {{:index, ref}, [%OperationSummary{}]}
       {{:operation, ref, op_id}, %Operation{}}
       {{:component, ref, kind, name}, json}
+      {{:index, ref}, [%OperationSummary{}]}
+      {{:meta, ref}, %Meta{}}                  # written last: the commit marker
 
   `spec_id` is the content hash itself — nothing else is needed to name a
   document, and it makes `put/2` idempotent without a read-modify-write.
-  `put/2` writes the children first and `{:meta, ref}` last, so a concurrent
-  putter that finds the marker knows the rest is already there; every write
-  is the same bytes at the same key, so racing putters cannot interleave
-  into something neither of them wrote.
+  `put/2` writes in the order listed — canonical bytes, then the operation
+  and component rows, then the index, and `{:meta, ref}` last — and all five
+  reads gate on `{:meta, ref}` first, so a projection mid-write is invisible
+  rather than half-visible, and a concurrent putter that finds the marker
+  knows the rest is already there. Every write is the same bytes at the same
+  key, so racing putters cannot interleave into something neither of them
+  wrote.
 
   `pointer/4` decodes the canonical document per call. That is the slow path
   by design (`SpecStore`'s docs), and a store meant for small specs should
@@ -34,7 +37,7 @@ defmodule OapiCodemode.SpecStore.ETS do
 
   @doc "Creates a store table and returns it — the handle a `store` tuple carries."
   @spec new() :: :ets.table()
-  def new, do: :ets.new(:oapi_spec_store, [:set, :public])
+  def new, do: :ets.new(:oapi_spec_store, [:set, :public, read_concurrency: true])
 
   @impl SpecStore
   def put(table, %Decomposed{} = decomposed) do
@@ -44,9 +47,9 @@ defmodule OapiCodemode.SpecStore.ETS do
       {:ok, ref}
     else
       :ets.insert(table, {{:canonical, decomposed.content_hash}, decomposed.canonical})
-      :ets.insert(table, {{:index, ref}, index_entries(decomposed)})
       :ets.insert(table, operation_rows(ref, decomposed))
       :ets.insert(table, component_rows(ref, decomposed))
+      :ets.insert(table, {{:index, ref}, index_entries(decomposed)})
       :ets.insert(table, {{:meta, ref}, Meta.from_decomposed(decomposed)})
       {:ok, ref}
     end
@@ -56,10 +59,14 @@ defmodule OapiCodemode.SpecStore.ETS do
   def meta(table, ref), do: fetch(table, {:meta, ref})
 
   @impl SpecStore
-  def index(table, ref), do: fetch(table, {:index, ref})
+  def index(table, ref) do
+    with :ok <- ensure_known(table, ref), do: fetch(table, {:index, ref})
+  end
 
   @impl SpecStore
-  def operation(table, ref, op_id), do: fetch(table, {:operation, ref, op_id})
+  def operation(table, ref, op_id) do
+    with :ok <- ensure_known(table, ref), do: fetch(table, {:operation, ref, op_id})
+  end
 
   @impl SpecStore
   def components(table, ref, keys) do
@@ -115,12 +122,19 @@ defmodule OapiCodemode.SpecStore.ETS do
     end
   end
 
-  # A ref names a projection; reads that would otherwise answer "nothing
-  # here" for an unknown one — an empty component map, a pointer into the
-  # canonical document a sibling version shares — go through the marker.
+  # `{:meta, ref}` is both "this projection exists" and "it is fully
+  # written", so every read passes through here. Two things depend on it:
+  # reads that would otherwise answer "nothing here" for an unknown ref (an
+  # empty component map, a pointer into the canonical document a sibling
+  # version shares), and reads of a ref whose rows are still landing.
   defp ensure_known(table, ref) do
     if :ets.member(table, {:meta, ref}), do: :ok, else: {:error, :not_found}
   end
 
+  # Encoding the target in full and then refusing it costs one throwaway
+  # iodata of a document we already hold whole in memory, which is nothing
+  # at the scale this store is for. A store whose documents do not fit in
+  # memory must bound *before* allocating — size the target in the database,
+  # or fetch it under a limit — rather than copying it out to measure it.
   defp encoded_size(term), do: term |> Jason.encode_to_iodata!() |> IO.iodata_length()
 end

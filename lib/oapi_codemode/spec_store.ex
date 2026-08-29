@@ -163,6 +163,14 @@ defmodule OapiCodemode.SpecStore do
   @typedoc "One projection of one document — every read names the version it wants."
   @type ref :: {spec_id(), pos_integer()}
 
+  @typedoc """
+  A read's answer.
+
+  `:not_found` is the one error every store must speak, and the only one the
+  library branches on — an unknown ref, an unknown operation id, a pointer
+  that names nothing. `pointer/4` adds `:too_large`. Anything else is the
+  store's own trouble (a dead connection, a timeout), passed up unread.
+  """
   @type result(t) :: {:ok, t} | {:error, :not_found | term()}
 
   @typedoc "A component's `{kind, name}` address, e.g. `{\"schemas\", \"Pet\"}`."
@@ -185,7 +193,17 @@ defmodule OapiCodemode.SpecStore do
   @doc "What the registry reads once, at registration."
   @callback meta(handle(), ref()) :: result(Meta.t())
 
-  @doc "The slim search index: every operation, no schemas."
+  @doc """
+  The slim search index: every operation, no schemas.
+
+  In document order — the order `%Decomposed{}` carries its operations in,
+  which `OapiCodemode.Ingest` derives from the document itself (paths in
+  lexical order, methods in a fixed order within a path). A store persists
+  that order and hands it back; it does not impose one of its own. Search
+  results and `search_apis` listings are read in it, so an implementation
+  that returns rows in whatever order the storage engine felt like — a
+  `SELECT` with no `ORDER BY` — is not conformant.
+  """
   @callback index(handle(), ref()) :: result([OperationSummary.t()])
 
   @doc "One operation, payload `$ref`s preserved exactly as the document wrote them."

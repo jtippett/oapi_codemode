@@ -1,6 +1,6 @@
 defmodule OapiCodemode.ToolsTest do
   use ExUnit.Case, async: true
-  alias OapiCodemode.{Tools, Registry, Ingest, ApiConfig, Fixtures}
+  alias OapiCodemode.{Tools, Registry, ApiConfig, Fixtures, StoreFixtures}
   alias OapiCodemode.Executor.Mock
 
   defmodule NoneResolver do
@@ -11,8 +11,7 @@ defmodule OapiCodemode.ToolsTest do
 
   setup do
     reg = start_supervised!({Registry, name: nil})
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-    :ok = Registry.register(reg, "petstore", art, %ApiConfig{})
+    :ok = Registry.register(reg, "petstore", petstore_spec(), %ApiConfig{})
 
     opts = [
       registry: reg,
@@ -36,7 +35,10 @@ defmodule OapiCodemode.ToolsTest do
   test "search runs code against specs global and JSON-encodes the result", %{opts: opts} do
     Mock.set_response(fn code, env ->
       assert code =~ "spec"
-      assert %{"petstore" => %{"paths" => _}} = Jason.decode!(env.globals["__oapi_specs_json"])
+
+      assert %{"petstore" => [%{"id" => _} | _]} =
+               Jason.decode!(env.globals["__oapi_specs_json"])
+
       {:ok, %{value: [%{"path" => "/pets"}], logs: []}}
     end)
 
@@ -405,10 +407,8 @@ defmodule OapiCodemode.ToolsTest do
 
     # M9: the globals the execute description declares must really arrive.
     test "sandbox_globals and apiNames reach the sandbox", %{reg: reg, opts: opts} do
-      {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-
       :ok =
-        Registry.register(reg, "petstore", art, %ApiConfig{
+        Registry.register(reg, "petstore", petstore_spec(), %ApiConfig{
           sandbox_globals: %{"storeId" => "s1"}
         })
 
@@ -447,8 +447,7 @@ defmodule OapiCodemode.ToolsTest do
 
     # M9: two registered APIs are both addressable in the same run.
     test "both registered APIs are reachable from one run", %{reg: reg, opts: opts} do
-      {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-      :ok = Registry.register(reg, "other", art, %ApiConfig{})
+      :ok = Registry.register(reg, "other", petstore_spec(), %ApiConfig{})
 
       Req.Test.stub(TwoApiStub, fn conn -> Req.Test.json(conn, %{"host" => conn.host}) end)
 
@@ -615,7 +614,10 @@ defmodule OapiCodemode.ToolsTest do
          %{opts: opts} do
       Mock.set_response(fn code, env ->
         refute Map.has_key?(env.globals, "specs")
-        assert %{"petstore" => %{"paths" => _}} = Jason.decode!(env.globals["__oapi_specs_json"])
+
+        assert %{"petstore" => [%{"id" => _} | _]} =
+                 Jason.decode!(env.globals["__oapi_specs_json"])
+
         assert code =~ "JSON.parse"
         assert code =~ "Object.keys(specs)"
         {:ok, %{value: nil, logs: []}}
@@ -631,8 +633,11 @@ defmodule OapiCodemode.ToolsTest do
   # globals on top just keeps the model from being shown APIs it cannot call.
   describe "per-call API allowlist" do
     setup %{reg: reg} do
-      {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-      :ok = Registry.register(reg, "other", art, %ApiConfig{sandbox_globals: %{"id" => "o1"}})
+      :ok =
+        Registry.register(reg, "other", petstore_spec(), %ApiConfig{
+          sandbox_globals: %{"id" => "o1"}
+        })
+
       :ok
     end
 
@@ -820,10 +825,8 @@ defmodule OapiCodemode.ToolsTest do
     @uuid_re ~r/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
     setup %{reg: reg, opts: opts} do
-      {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-
       :ok =
-        Registry.register(reg, "idem", art, %ApiConfig{
+        Registry.register(reg, "idem", petstore_spec(), %ApiConfig{
           auto_idempotency_header: "idempotency-key"
         })
 
@@ -1037,4 +1040,6 @@ defmodule OapiCodemode.ToolsTest do
       assert_raise ArgumentError, ~r/must differ/, fn -> Tools.definitions(bad_opts) end
     end
   end
+
+  defp petstore_spec, do: StoreFixtures.store(Fixtures.clean_3_1())
 end

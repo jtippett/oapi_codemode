@@ -6,11 +6,21 @@ defmodule OapiCodemode.Proxy.Matcher do
   """
 
   alias OapiCodemode.Operation
+  alias OapiCodemode.SpecStore.OperationSummary
 
   @max_suggestions 5
 
-  @spec match([Operation.t()], String.t(), String.t()) ::
-          {:ok, Operation.t(), %{String.t() => String.t()}}
+  @typedoc """
+  What matching reads: `id`, `method` and `segments`.
+
+  A stored `%OapiCodemode.Operation{}` has them and so does the registry's
+  cached index entry, and the index is what the proxy matches against — the
+  operation itself is read from the store only once one has been matched.
+  """
+  @type candidate :: Operation.t() | OperationSummary.t()
+
+  @spec match([candidate()], String.t(), String.t()) ::
+          {:ok, candidate(), %{String.t() => String.t()}}
           | {:error, {:no_match, [String.t()]}}
   def match(operations, method, path) do
     method = String.downcase(method)

@@ -1,18 +1,18 @@
 defmodule OapiCodemode.Tools.DescriptionsTest do
   use ExUnit.Case, async: true
   alias OapiCodemode.Tools.Descriptions
-  alias OapiCodemode.{Registry, Ingest, ApiConfig, Fixtures}
+  alias OapiCodemode.{ApiConfig, Fixtures, Operation, Registry, StoreFixtures}
 
   setup do
     reg = start_supervised!({Registry, name: nil})
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
+    spec = StoreFixtures.store(Fixtures.clean_3_1())
 
     :ok =
-      Registry.register(reg, "petstore", art, %ApiConfig{
+      Registry.register(reg, "petstore", spec, %ApiConfig{
         sandbox_globals: %{"storeId" => "s1"}
       })
 
-    %{reg: reg, art: art}
+    %{reg: reg, spec: spec}
   end
 
   test "search description lists APIs, tags, spec shape types, and examples", %{reg: reg} do
@@ -21,9 +21,10 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
     assert desc =~ "Petstore"
     # tag vocabulary
     assert desc =~ "pets"
-    # spec-shape TS declarations (CF-style)
-    assert desc =~ "interface OperationInfo"
-    assert desc =~ "specs.petstore.paths"
+    # index-shape TS declarations
+    assert desc =~ "interface Operation {"
+    assert desc =~ "declare const specs: Record<string, Operation[]>;"
+    assert desc =~ "specs.petstore —"
     # worked example
     assert desc =~ "Object.entries"
   end
@@ -45,14 +46,14 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
   # option advertised that the proxy would reject on every call.
   test "execute description declares headers only when passthrough is configured", %{
     reg: reg,
-    art: art
+    spec: spec
   } do
     without = Descriptions.execute(Registry.list(reg))
     refute without =~ "headers?:"
     refute without =~ "Per-call headers"
 
     :ok =
-      Registry.register(reg, "billing", art, %ApiConfig{
+      Registry.register(reg, "billing", spec, %ApiConfig{
         passthrough_headers: ["Idempotency-Key"]
       })
 
@@ -69,13 +70,13 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
   # configures it, none of that text (or the option) may appear.
   test "execute description teaches auto idempotency only when configured", %{
     reg: reg,
-    art: art
+    spec: spec
   } do
     without = Descriptions.execute(Registry.list(reg))
     refute without =~ "idempotencyKey"
 
     :ok =
-      Registry.register(reg, "billing", art, %ApiConfig{
+      Registry.register(reg, "billing", spec, %ApiConfig{
         auto_idempotency_header: "idempotency-key"
       })
 
@@ -122,9 +123,9 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
     assert desc =~ "context.petstore.storeId"
   end
 
-  test "execute description omits the context global when no API declares one", %{art: art} do
+  test "execute description omits the context global when no API declares one", %{spec: spec} do
     reg = start_supervised!({Registry, name: nil}, id: :no_ctx_reg)
-    :ok = Registry.register(reg, "plain", art, %ApiConfig{})
+    :ok = Registry.register(reg, "plain", spec, %ApiConfig{})
 
     desc = Descriptions.execute(Registry.list(reg))
     refute desc =~ "declare const context"
@@ -145,8 +146,15 @@ defmodule OapiCodemode.Tools.DescriptionsTest do
   end
 
   test "tag vocabularies are truncated past the limit", %{} do
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-    many_tags = %{art | tags: Enum.map(1..100, &"tag#{&1}")}
+    op = %Operation{
+      id: "op",
+      method: "get",
+      path: "/things",
+      segments: ["things"],
+      tags: Enum.map(1..100, &"tag#{&1}")
+    }
+
+    many_tags = StoreFixtures.store_of([op])
     reg2 = start_supervised!({Registry, name: nil}, id: :reg2)
     :ok = Registry.register(reg2, "big", many_tags, %ApiConfig{base_url: "https://x.example.com"})
 

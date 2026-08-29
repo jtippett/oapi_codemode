@@ -1,11 +1,10 @@
 defmodule OapiCodemode.Proxy.ValidatorTest do
   use ExUnit.Case, async: true
   alias OapiCodemode.Proxy.Validator
-  alias OapiCodemode.{Ingest, Fixtures, Operation}
+  alias OapiCodemode.{Fixtures, Operation, StoreFixtures}
 
   setup do
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-    ops = Map.new(art.operations, &{&1.id, &1})
+    ops = Map.new(StoreFixtures.operations(Fixtures.clean_3_1()), &{&1.id, &1})
     %{ops: ops}
   end
 

@@ -1,8 +1,7 @@
 defmodule OapiCodemode.ProxyTest do
   use ExUnit.Case, async: true
   import ExUnit.CaptureLog
-  alias OapiCodemode.{Proxy, Ingest, ApiConfig, Fixtures, Artifact, Operation}
-  alias OapiCodemode.Registry.Entry
+  alias OapiCodemode.{Proxy, ApiConfig, Fixtures, Operation, StoreFixtures}
 
   defmodule StaticResolver do
     @behaviour OapiCodemode.Credentials
@@ -29,12 +28,10 @@ defmodule OapiCodemode.ProxyTest do
   end
 
   setup do
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-
-    entry = %Entry{
-      artifact: art,
-      config: %ApiConfig{base_url: "https://petstore.example.com/v1"}
-    }
+    entry =
+      StoreFixtures.entry(Fixtures.clean_3_1(), %ApiConfig{
+        base_url: "https://petstore.example.com/v1"
+      })
 
     ctx = %{
       resolver: StaticResolver,
@@ -313,12 +310,10 @@ defmodule OapiCodemode.ProxyTest do
 
   describe "custom-operation pipeline wiring (I3, I5, M9)" do
     defp custom_entry(operations) do
-      artifact = %Artifact{spec: %{}, operations: operations, security_schemes: %{}}
-
-      %Entry{
-        artifact: artifact,
-        config: %ApiConfig{base_url: "https://api.example.com", validate: :strict}
-      }
+      StoreFixtures.entry(
+        StoreFixtures.store_of(operations),
+        %ApiConfig{base_url: "https://api.example.com", validate: :strict}
+      )
     end
 
     defp noauth_ctx do
@@ -475,12 +470,6 @@ defmodule OapiCodemode.ProxyTest do
     end
 
     defp free_entry(operations, opts \\ []) do
-      artifact = %Artifact{
-        spec: %{},
-        operations: operations,
-        security_schemes: Keyword.get(opts, :security_schemes, %{})
-      }
-
       config =
         struct!(
           ApiConfig,
@@ -490,7 +479,12 @@ defmodule OapiCodemode.ProxyTest do
           )
         )
 
-      %Entry{artifact: artifact, config: config}
+      store =
+        StoreFixtures.store_of(operations,
+          security_schemes: Keyword.get(opts, :security_schemes, %{})
+        )
+
+      StoreFixtures.entry(store, config)
     end
 
     defp free_ctx(resolver \\ NoAuthResolver) do

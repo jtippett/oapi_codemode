@@ -46,10 +46,9 @@ defmodule OapiCodemode.SafeJSEndToEndTest do
           "code" => """
           () => {
             const hits = [];
-            for (const entry of Object.entries(specs.petstore.paths)) {
-              const methods = entry[1];
-              if (methods.get && methods.get.tags && methods.get.tags.includes("pets")) {
-                hits.push({ path: entry[0], summary: methods.get.summary });
+            for (const op of specs.petstore) {
+              if (op.method === "get" && op.tags.includes("pets")) {
+                hits.push({ path: op.path, summary: op.summary });
               }
             }
             return hits;
@@ -134,7 +133,7 @@ defmodule OapiCodemode.SafeJSEndToEndTest do
              decoded["calls"]
   end
 
-  test "x_api fixture: search finds getPostsById through the NIF (4MB globals payload)",
+  test "x_api fixture: search finds getPostsById through the NIF",
        %{reg: reg} do
     :ok = OapiCodemode.ingest_and_register(reg, "x_api", Fixtures.x_api())
 
@@ -150,14 +149,9 @@ defmodule OapiCodemode.SafeJSEndToEndTest do
     code = """
     () => {
       const hits = [];
-      for (const pathEntry of Object.entries(specs.x_api.paths)) {
-        const path = pathEntry[0];
-        if (!path.includes("tweets")) continue;
-        for (const opEntry of Object.entries(pathEntry[1])) {
-          const op = opEntry[1];
-          if (op && typeof op === "object" && op.operationId) {
-            hits.push({ path, method: opEntry[0], operationId: op.operationId });
-          }
+      for (const op of specs.x_api) {
+        if (op.path.includes("tweets")) {
+          hits.push({ path: op.path, method: op.method, operationId: op.id });
         }
       }
       return hits;

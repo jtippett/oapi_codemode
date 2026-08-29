@@ -119,6 +119,13 @@ defmodule OapiCodemode.SpecStoreCase do
           assert summary.param_index == [
                    %{"name" => "limit", "in" => "query", "required" => true}
                  ]
+
+          # `segments` is derived from `path` on the way out, not carried in
+          # the JSON entry, so the proxy can match against a summary.
+          assert summary.segments == ["widgets"]
+
+          templated = Enum.find(index, &(&1.id == "updateWidget"))
+          assert templated.segments == ["widgets", {:param, "id"}]
         end
 
         test "the index encodes to exactly the index_bytes meta reports" do

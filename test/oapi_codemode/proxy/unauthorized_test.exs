@@ -9,8 +9,7 @@ defmodule OapiCodemode.Proxy.UnauthorizedTest do
 
   import ExUnit.CaptureLog
 
-  alias OapiCodemode.{ApiConfig, Fixtures, Ingest, Proxy}
-  alias OapiCodemode.Registry.Entry
+  alias OapiCodemode.{ApiConfig, Fixtures, Proxy, StoreFixtures}
 
   @old "tok-old-secret"
   @new "tok-new-secret"
@@ -54,15 +53,11 @@ defmodule OapiCodemode.Proxy.UnauthorizedTest do
   end
 
   setup do
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-
-    entry = %Entry{
-      artifact: art,
-      config: %ApiConfig{
+    entry =
+      StoreFixtures.entry(Fixtures.clean_3_1(), %ApiConfig{
         base_url: "https://petstore.example.com/v1",
         auto_idempotency_header: "idempotency-key"
-      }
-    }
+      })
 
     ctx = %{
       resolver: RefreshResolver,

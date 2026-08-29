@@ -108,15 +108,27 @@ defmodule OapiCodemode.SpecStore do
     restated here: `from_operation/1` goes through it, and `index_entry/1`
     inverts the same key table. That keeps the `index_bytes` measured at
     ingest equal to the bytes a store's index is later encoded to.
+
+    `segments` is the exception: it is `path` parsed into literals and
+    `{:param, name}` holes, derived here rather than stored or encoded,
+    because `OapiCodemode.Proxy.Matcher` binds an intercepted path against
+    it on every request and re-splitting the whole index per request would
+    be the same work over and over. Deriving it in the two constructors
+    means every store's index carries it without persisting a second
+    spelling of `path`, and `index_entry/1` leaves it out — the sandbox
+    reads paths, not our match shape.
     """
 
-    @enforce_keys [:id, :method, :path]
-    defstruct [:id, :method, :path, :summary, tags: [], param_index: []]
+    alias OapiCodemode.Ingest.Normalize
+
+    @enforce_keys [:id, :method, :path, :segments]
+    defstruct [:id, :method, :path, :segments, :summary, tags: [], param_index: []]
 
     @type t :: %__MODULE__{
             id: String.t(),
             method: String.t(),
             path: String.t(),
+            segments: [String.t() | {:param, String.t()}],
             summary: String.t() | nil,
             tags: [String.t()],
             param_index: [map()]
@@ -142,7 +154,8 @@ defmodule OapiCodemode.SpecStore do
     @doc "Reads a summary out of an `OapiCodemode.Ingest.index_entry/1` map."
     @spec from_index_entry(map()) :: t()
     def from_index_entry(entry) when is_map(entry) do
-      struct!(__MODULE__, Enum.map(@keys, fn {field, key} -> {field, Map.fetch!(entry, key)} end))
+      fields = Enum.map(@keys, fn {field, key} -> {field, Map.fetch!(entry, key)} end)
+      struct!(__MODULE__, [{:segments, Normalize.parse_segments(entry["path"])} | fields])
     end
 
     @doc "The index-entry map for this summary — what gets spliced into the sandbox."

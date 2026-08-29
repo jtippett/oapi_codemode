@@ -12,24 +12,24 @@ defmodule OapiCodemodeTest do
     assert {:ok, _} = OapiCodemode.Registry.lookup(reg, "petstore")
   end
 
-  test "register/4 registers a pre-ingested artifact without re-parsing" do
+  test "register/4 binds a spec already in a store, without re-parsing" do
     {:ok, registry} = OapiCodemode.Registry.start_link(name: nil)
-    {:ok, artifact} = OapiCodemode.ingest(OapiCodemode.Fixtures.clean_3_1())
+    {store, ref} = OapiCodemode.StoreFixtures.store(OapiCodemode.Fixtures.clean_3_1())
 
     assert :ok =
-             OapiCodemode.register(registry, "petstore", artifact,
+             OapiCodemode.register(registry, "petstore", {store, ref},
                base_url: "https://api.example.com"
              )
 
-    assert {:ok, %{artifact: ^artifact}} = OapiCodemode.Registry.lookup(registry, "petstore")
+    assert {:ok, %{store: ^store, ref: ^ref}} = OapiCodemode.Registry.lookup(registry, "petstore")
   end
 
   test "register/4 rejects unknown config options" do
     {:ok, registry} = OapiCodemode.Registry.start_link(name: nil)
-    {:ok, artifact} = OapiCodemode.ingest(OapiCodemode.Fixtures.clean_3_1())
+    spec = OapiCodemode.StoreFixtures.store(OapiCodemode.Fixtures.clean_3_1())
 
     assert {:error, {:invalid_config_option, :base_urll}} =
-             OapiCodemode.register(registry, "petstore", artifact, base_urll: "x")
+             OapiCodemode.register(registry, "petstore", spec, base_urll: "x")
   end
 
   # A typo'd config key (e.g. `bas_url` instead of `base_url`) used to raise

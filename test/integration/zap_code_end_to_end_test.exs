@@ -45,20 +45,19 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
     assert execute.name == "execute_api_code"
 
     # Safe-dialect version of the idiomatic search (see the skipped test
-    # below and R2.1–R2.3, R2.7 in ex_zapcode's findings): pair indexing
-    # instead of for-of head destructuring, && guards instead of ?., and
-    # member chains hoisted to consts before entering the object literal.
+    # below and R2.1–R2.3, R2.7 in ex_zapcode's findings): no for-of head
+    # destructuring, && guards instead of ?., and member chains hoisted to
+    # consts before entering the object literal.
     {:ok, found} =
       search.handler.(
         %{
           "code" => """
           async () => {
             const hits = [];
-            for (const entry of Object.entries(specs.petstore.paths)) {
-              const methods = entry[1];
-              if (methods.get && methods.get.tags && methods.get.tags.includes("pets")) {
-                const path = entry[0];
-                const summary = methods.get.summary;
+            for (const op of specs.petstore) {
+              if (op.method === "get" && op.tags && op.tags.includes("pets")) {
+                const path = op.path;
+                const summary = op.summary;
                 hits.push({ path: path, summary: summary });
               }
             }
@@ -109,7 +108,7 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
   # test is the idiomatic LLM shape — the Deno e2e runs it verbatim — and
   # exercises R2.1 + R2.3 together. Unskip when the iterator-state fix lands.
   @tag skip: "zapcode engine: for-of iterator-state cluster (R2.1–R2.3)"
-  test "search with idiomatic for-of entry destructuring", %{opts: opts} do
+  test "search with idiomatic for-of destructuring", %{opts: opts} do
     [search, _execute] = OapiCodemode.tools(opts) |> Enum.sort_by(& &1.name, :desc)
 
     {:ok, found} =
@@ -118,9 +117,9 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
           "code" => """
           async () => {
             const hits = [];
-            for (const [path, methods] of Object.entries(specs.petstore.paths)) {
-              if (methods.get?.tags?.includes("pets")) {
-                hits.push({ path, summary: methods.get.summary });
+            for (const { path, method, tags, summary } of specs.petstore) {
+              if (method === "get" && tags?.includes("pets")) {
+                hits.push({ path, summary });
               }
             }
             return hits;
@@ -224,22 +223,21 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
   end
 
   # ENGINE GAP (zapcode R2.9 + R2.6): array indexing is O(n) — container
-  # deep-copied per access — so scanning a real spec is O(n²) time, and the
-  # for-of dialect instead accumulates per-iteration copies as live memory
-  # (this search peaked >661MB against a 512MB cap on the 4MB fixture).
-  # Search over multi-MB specs is infeasible in the current engine in any
-  # dialect. Unskip when containers get reference/COW semantics.
-  @tag skip: "zapcode engine: O(n²) iteration / live-copy growth on large specs (R2.9)"
-  test "x_api fixture: search finds getPostsById through the NIF (4MB globals payload)",
+  # deep-copied per access — so scanning a large payload is O(n²) time, and
+  # the for-of dialect instead accumulates per-iteration copies as live
+  # memory (this search peaked >661MB against a 512MB cap back when search
+  # shipped the whole dereferenced document, ~4MB for x_api). What reaches
+  # the sandbox is now the slim index, orders of magnitude smaller, so
+  # re-measure before unskipping — the gap may simply no longer bite here.
+  @tag skip: "zapcode engine: O(n²) iteration / live-copy growth on large payloads (R2.9)"
+  test "x_api fixture: search finds getPostsById through the NIF",
        %{reg: reg} do
     :ok = OapiCodemode.ingest_and_register(reg, "x_api", Fixtures.x_api())
 
-    # Value-typed representation costs far more than the JSON size: the 4MB
-    # x_api globals measure ~50MB live, Object.entries deep-copies whatever
-    # it iterates, and this nested search loop peaks >333MB — so search over
-    # real specs needs several times zapcode's 64MB default cap. This is
-    # what :executor_opts is for; the cap stays hard, just sized for the
-    # workload (R2.6 in ex_zapcode's findings).
+    # Value-typed representation costs far more than the JSON size, so the
+    # cap is raised for this run. That is what :executor_opts is for: the cap
+    # stays hard, just sized for the workload (R2.6 in ex_zapcode's
+    # findings).
     opts = [
       registry: reg,
       executor: OapiCodemode.Executor.ZapCode,
@@ -250,22 +248,19 @@ defmodule OapiCodemode.ZapCodeEndToEndTest do
 
     [search, _execute] = OapiCodemode.tools(opts) |> Enum.sort_by(& &1.name, :desc)
 
-    # Safe dialect: classic `for` for the inner loop (nested for-of silently
-    # truncates, R2.2) and member chains hoisted before the push (R2.7).
+    # Safe dialect: classic `for` (nested for-of silently truncates, R2.2)
+    # and member chains hoisted before the push (R2.7).
     code = """
     async () => {
       const hits = [];
-      for (const pathEntry of Object.entries(specs.x_api.paths)) {
-        const path = pathEntry[0];
-        if (!path.includes("tweets")) continue;
-        const ops = Object.entries(pathEntry[1]);
-        for (let i = 0; i < ops.length; i++) {
-          const method = ops[i][0];
-          const op = ops[i][1];
-          if (op && typeof op === "object" && op.operationId) {
-            const operationId = op.operationId;
-            hits.push({ path: path, method: method, operationId: operationId });
-          }
+      const ops = specs.x_api;
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        const path = op.path;
+        if (path.includes("tweets")) {
+          const method = op.method;
+          const operationId = op.id;
+          hits.push({ path: path, method: method, operationId: operationId });
         }
       }
       return hits;

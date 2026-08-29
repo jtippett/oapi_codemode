@@ -62,17 +62,17 @@ defmodule OapiCodemode.EndToEndTest do
     assert search.name == "search_apis"
     assert execute.name == "execute_api_code"
 
-    # 1. Search: LLM-shaped JS filters the spec-as-data for GET operations
-    # tagged "pets".
+    # 1. Search: LLM-shaped JS filters the slim operation index for GET
+    # operations tagged "pets".
     {:ok, found} =
       search.handler.(
         %{
           "code" => """
           async () => {
             const hits = [];
-            for (const [path, methods] of Object.entries(specs.petstore.paths)) {
-              if (methods.get?.tags?.includes("pets")) {
-                hits.push({ path, summary: methods.get.summary });
+            for (const op of specs.petstore) {
+              if (op.method === "get" && op.tags.includes("pets")) {
+                hits.push({ path: op.path, summary: op.summary });
               }
             }
             return hits;
@@ -148,7 +148,7 @@ defmodule OapiCodemode.EndToEndTest do
              decoded["calls"]
   end
 
-  test "x_api fixture: search finds getPostsById through the real sandbox (4MB globals payload)",
+  test "x_api fixture: search finds getPostsById through the real sandbox",
        %{reg: reg} do
     :ok = OapiCodemode.ingest_and_register(reg, "x_api", Fixtures.x_api())
 
@@ -164,12 +164,9 @@ defmodule OapiCodemode.EndToEndTest do
     code = """
     async () => {
       const hits = [];
-      for (const [path, methods] of Object.entries(specs.x_api.paths)) {
-        if (!path.includes("tweets")) continue;
-        for (const [method, op] of Object.entries(methods)) {
-          if (op && typeof op === "object" && op.operationId) {
-            hits.push({ path, method, operationId: op.operationId });
-          }
+      for (const op of specs.x_api) {
+        if (op.path.includes("tweets")) {
+          hits.push({ path: op.path, method: op.method, operationId: op.id });
         }
       }
       return hits;

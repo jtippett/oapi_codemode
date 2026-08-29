@@ -174,15 +174,15 @@ defmodule OapiCodemode.Tools do
   # into the host's tool loop.
   defp search(_args, _host_ctx, _opts), do: {:error, "missing required argument: code"}
 
-  # I3: the specs reach the sandbox as one pre-encoded JSON string (cached
+  # I3: the indexes reach the sandbox as one pre-encoded JSON string (cached
   # per registration) parsed guest-side — measured 3x cheaper than term
-  # conversion for a multi-MB spec. Assembled by splicing the cached
-  # per-API JSON; nothing is re-encoded here.
+  # conversion for a large spec. Assembled by splicing the cached per-API
+  # JSON; nothing is re-encoded here.
   defp specs_json(metas) do
     IO.iodata_to_binary([
       "{",
       Enum.map_intersperse(metas, ",", fn {name, meta} ->
-        [Jason.encode!(name), ":", meta.spec_json]
+        [Jason.encode!(name), ":", meta.index_json]
       end),
       "}"
     ])

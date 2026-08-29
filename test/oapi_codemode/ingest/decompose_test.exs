@@ -339,6 +339,12 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
              }
     end
 
+    test "a malformed securitySchemes field is tolerated" do
+      decomposed = decompose!(json(spec(%{"components" => %{"securitySchemes" => "nope"}})))
+
+      assert decomposed.projection.security_schemes == %{}
+    end
+
     test "tags keeps only string tags, sorted and deduped" do
       decomposed =
         decompose!(
@@ -839,25 +845,36 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
     end
 
     test "an unguarded raise is downgraded to {:error, {:malformed_spec, _}}" do
-      # A YAML mapping key that is itself a collection reaches `to_string/1`
-      # in the parser and raises; the backstop catches it, as it does for
-      # `ingest/1` (see `OapiCodemode.IngestTest`).
-      raw = """
-      openapi: "3.1.0"
-      paths:
-        ? {a: 1}
-        : get:
-            responses: {}
-      """
-
-      assert {:error, {:malformed_spec, message}} = Ingest.decompose(raw)
+      assert {:error, {:malformed_spec, message}} = Ingest.decompose(collection_key_yaml("1"))
       assert is_binary(message)
+      assert message =~ "cannot convert the given list to a string"
+    end
+
+    # An exception message can embed `inspect/1` of the offending value, and
+    # that value is tenant-uploaded spec content: it must never be returned
+    # whole.
+    test "an oversized exception message is truncated, not returned whole" do
+      huge = String.duplicate("a", 10_000)
+
+      assert {:error, {:malformed_spec, message}} = Ingest.decompose(collection_key_yaml(huge))
+      assert String.length(message) < 1_000
+      assert String.ends_with?(message, "... (truncated)")
     end
   end
 
-  describe "the existing ingest/1 path" do
-    test "still produces an Artifact" do
-      assert {:ok, %OapiCodemode.Artifact{}} = Ingest.ingest(Fixtures.clean_3_1())
-    end
+  # A YAML mapping whose *key* is itself a collection (`? {a: 1}`), which
+  # `Parser.stringify_keys/1` hands to `to_string/1` — no `String.Chars`
+  # implementation covers a nested collection, so it raises. Not a site
+  # covered by any of the targeted lenient-ignore guards (key shape isn't
+  # validated anywhere) — exactly the kind of "next unaudited crash site"
+  # the backstop exists for.
+  defp collection_key_yaml(key_value) do
+    """
+    openapi: "3.1.0"
+    paths:
+      ? {a: #{key_value}}
+      : get:
+          responses: {}
+    """
   end
 end

@@ -1,11 +1,10 @@
 defmodule OapiCodemode.Proxy.MatcherTest do
   use ExUnit.Case, async: true
   alias OapiCodemode.Proxy.Matcher
-  alias OapiCodemode.{Ingest, Fixtures, Operation}
+  alias OapiCodemode.{Fixtures, Operation, StoreFixtures}
 
   setup do
-    {:ok, art} = Ingest.ingest(Fixtures.clean_3_1())
-    %{ops: art.operations}
+    %{ops: StoreFixtures.operations(Fixtures.clean_3_1())}
   end
 
   test "matches a literal path", %{ops: ops} do

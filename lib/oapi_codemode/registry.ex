@@ -1,7 +1,28 @@
 defmodule OapiCodemode.Registry do
   @moduledoc """
-  Holds ingested artifacts and per-API config in ETS. No persistence:
-  hosts re-register at boot from wherever they keep specs.
+  Binds api names to `{store, ref}` plus per-API config, in ETS. No
+  persistence: hosts re-register at boot from wherever their specs live.
+
+  A registration holds no spec bytes. It reads the `OapiCodemode.SpecStore`
+  exactly twice, both at registration — `meta/2`, which is where a missing
+  `ApiConfig.base_url` falls back to the document's default server and
+  where tool descriptions get title and tags, and `index/2`, the slim
+  search index — and caches only what every later call needs. Everything
+  else (an operation, its schemas) is read from the store per call, against
+  the `ref` this registration was built on, so a newer projection of the
+  same document cannot change what a running loop sees.
+
+  Rows are `{api_name, {store, ref}, %ApiConfig{}, cache}`, where the cache
+  is the index twice over — as `%OperationSummary{}`s for the matcher, and
+  pre-encoded as JSON for the sandbox — plus the handful of `meta/2` and
+  config values the per-call paths read. `sandbox_meta/1` projects the three
+  fields the search hot path wants out of it, rather than copying an index
+  of thousands of summaries per tool call.
+
+  The store reads happen in the *caller*, not in the registry process: a
+  host registering fifty APIs at boot against a database-backed store
+  should not queue fifty round trips behind one mailbox. Only the ETS write
+  is a `GenServer.call`, because the table is `:protected`.
 
   Reads pay one GenServer.call to fetch the table ref — deliberate: lookups
   happen a handful of times per LLM tool call, so the hop is noise next to
@@ -10,12 +31,33 @@ defmodule OapiCodemode.Registry do
   """
 
   use GenServer
-  alias OapiCodemode.{Artifact, ApiConfig}
+
+  alias OapiCodemode.{ApiConfig, Ingest, SpecStore}
+  alias OapiCodemode.SpecStore.{ETS, Meta, OperationSummary}
 
   defmodule Entry do
-    @enforce_keys [:artifact, :config]
-    defstruct [:artifact, :config]
+    @moduledoc """
+    One registration as the proxy and the tool layer read it: where the
+    spec lives (`store` and the projection `ref`), the host's `config`, and
+    `meta` — the registration-time cache described in
+    `OapiCodemode.Registry`.
+    """
+
+    @enforce_keys [:store, :ref, :config, :meta]
+    defstruct [:store, :ref, :config, :meta]
+
+    @type t :: %__MODULE__{
+            store: SpecStore.store(),
+            ref: SpecStore.ref(),
+            config: ApiConfig.t(),
+            meta: map()
+          }
   end
+
+  # The slim index is spliced verbatim into the one JSON object the sandbox
+  # parses, so an index this big is not a spec we can search — refuse it at
+  # registration rather than at the first tool call.
+  @max_index_bytes 8 * 1024 * 1024
 
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
@@ -29,71 +71,171 @@ defmodule OapiCodemode.Registry do
   @api_name_re ~r/^[A-Za-z_][A-Za-z0-9_]*$/
 
   @doc """
-  Register an ingested artifact under `api_name`.
+  Register the spec at `{store, ref}` under `api_name`.
 
   `api_name` must be a valid JS identifier — it becomes a property name on
-  the sandbox globals. Returns `{:error, {:invalid_api_name, name}}`
-  otherwise, `{:error, {:invalid_idempotency_header, name}}` when
-  `auto_idempotency_header` is not a usable header name (empty, non-binary,
-  or one of the reserved names the library and credential layer own), or
-  `{:error, :no_base_url}` when neither the config nor the spec supplies a
-  server URL.
+  the sandbox globals. Refusals:
+
+    * `{:error, {:invalid_api_name, name}}` — not a JS identifier.
+    * `{:error, {:invalid_idempotency_header, name}}` —
+      `auto_idempotency_header` is not a usable header name (empty,
+      non-binary, or one of the reserved names the library and credential
+      layer own).
+    * `{:error, {:unknown_decomposer_version, version}}` — the `ref` names
+      a projection this library did not derive. Fail closed: mid-deploy,
+      the node running the old decomposer must not read a projection built
+      by the new one as if it understood it.
+    * `{:error, :no_base_url}` — neither the config nor the document
+      supplies a server URL.
+    * `{:error, :index_too_large}` — the search index alone exceeds
+      #{div(@max_index_bytes, 1024 * 1024)} MB.
+    * `{:error, {:index_bytes_mismatch, spliced, measured}}` — the index
+      the store handed back does not encode to the `index_bytes` its own
+      `meta/2` reported. The two numbers are the same bytes measured at
+      either end of the store, so a disagreement means the store is not
+      returning the index it was given, and the cap above would be
+      guarding a number nobody sees.
+
+  Store errors (`{:error, :not_found}` for a vanished projection, anything
+  else the implementation raises as a tuple) pass through unread.
   """
-  @spec register(GenServer.server(), String.t(), Artifact.t(), ApiConfig.t()) ::
-          :ok
-          | {:error,
-             {:invalid_api_name, term()} | {:invalid_idempotency_header, term()} | :no_base_url}
-  def register(server, api_name, %Artifact{} = artifact, %ApiConfig{} = config) do
-    cond do
-      not (is_binary(api_name) and Regex.match?(@api_name_re, api_name)) ->
-        {:error, {:invalid_api_name, api_name}}
+  @spec register(
+          GenServer.server(),
+          String.t(),
+          {SpecStore.store(), SpecStore.ref()},
+          ApiConfig.t()
+        ) ::
+          :ok | {:error, term()}
+  def register(server, api_name, {store, ref}, %ApiConfig{} = config) do
+    with :ok <- check_api_name(api_name),
+         :ok <- check_idempotency_header(config.auto_idempotency_header),
+         :ok <- check_decomposer_version(ref),
+         {:ok, meta} <- SpecStore.meta(store, ref),
+         {:ok, base_url} <- base_url(config, meta),
+         :ok <- check_index_bytes(meta),
+         {:ok, summaries} <- SpecStore.index(store, ref),
+         {:ok, index_json} <- index_json(summaries, meta) do
+      config = %{
+        config
+        | base_url: base_url,
+          auto_idempotency_header: downcase_or_nil(config.auto_idempotency_header)
+      }
 
-      not valid_idempotency_header?(config.auto_idempotency_header) ->
-        {:error, {:invalid_idempotency_header, config.auto_idempotency_header}}
-
-      true ->
-        GenServer.call(server, {:register, api_name, artifact, config})
+      GenServer.call(
+        server,
+        {:register, api_name, {store, ref}, config, cache(meta, config, summaries, index_json)}
+      )
     end
+  end
+
+  @doc """
+  The library-private store `OapiCodemode.ingest_and_register/4` puts into.
+
+  One ETS store per registry, created on first use and owned by the
+  registry process, so a host with one small spec and no store of its own
+  keeps its one-call registration: ingest, put, register. Hosts that have a
+  store of their own never touch it.
+  """
+  @spec private_store(GenServer.server()) :: SpecStore.store()
+  def private_store(server), do: GenServer.call(server, :private_store)
+
+  defp check_api_name(name) do
+    if is_binary(name) and Regex.match?(@api_name_re, name),
+      do: :ok,
+      else: {:error, {:invalid_api_name, name}}
   end
 
   # A reserved header (authorization, content-type, ...) as the idempotency
   # header would collide with credential attach or the body encoder.
-  defp valid_idempotency_header?(nil), do: true
+  defp check_idempotency_header(nil), do: :ok
 
-  defp valid_idempotency_header?(name) when is_binary(name) and name != "",
-    do: not OapiCodemode.Proxy.reserved_header?(String.downcase(name))
+  defp check_idempotency_header(name) when is_binary(name) and name != "" do
+    if OapiCodemode.Proxy.reserved_header?(String.downcase(name)),
+      do: {:error, {:invalid_idempotency_header, name}},
+      else: :ok
+  end
 
-  defp valid_idempotency_header?(_), do: false
+  defp check_idempotency_header(name), do: {:error, {:invalid_idempotency_header, name}}
 
-  @spec lookup(GenServer.server(), String.t()) :: {:ok, %Entry{}} | {:error, :unknown_api}
+  defp check_decomposer_version({_spec_id, version}) do
+    if version == Ingest.decomposer_version(),
+      do: :ok,
+      else: {:error, {:unknown_decomposer_version, version}}
+  end
+
+  defp base_url(config, %Meta{} = meta) do
+    case config.base_url || meta.default_base_url do
+      nil -> {:error, :no_base_url}
+      base_url -> {:ok, base_url}
+    end
+  end
+
+  defp check_index_bytes(%Meta{index_bytes: bytes}) when bytes > @max_index_bytes,
+    do: {:error, :index_too_large}
+
+  defp check_index_bytes(_meta), do: :ok
+
+  # `Ingest.index_entry/1` (through `OperationSummary.index_entry/1`) is the
+  # one definition of an index entry, so these bytes are the bytes
+  # `index_bytes` measured at decompose time. Asserting it holds is the
+  # single-sourcing invariant: it is what makes the cap above a cap on what
+  # actually reaches the sandbox.
+  defp index_json(summaries, %Meta{} = meta) do
+    json = summaries |> Enum.map(&OperationSummary.index_entry/1) |> Jason.encode!()
+
+    if byte_size(json) == meta.index_bytes,
+      do: {:ok, json},
+      else: {:error, {:index_bytes_mismatch, byte_size(json), meta.index_bytes}}
+  end
+
+  defp cache(%Meta{} = meta, %ApiConfig{} = config, summaries, index_json) do
+    %{
+      index_json: index_json,
+      summaries: summaries,
+      title: meta.title,
+      tags: meta.tags,
+      security_schemes: meta.security_schemes,
+      sandbox_globals: config.sandbox_globals,
+      auto_idempotency_header: config.auto_idempotency_header
+    }
+  end
+
+  @spec lookup(GenServer.server(), String.t()) :: {:ok, Entry.t()} | {:error, :unknown_api}
   def lookup(server, api_name) do
     table = GenServer.call(server, :table)
 
     case :ets.lookup(table, api_name) do
-      [{^api_name, entry, _meta}] -> {:ok, entry}
+      [row] -> {:ok, entry(row)}
       [] -> {:error, :unknown_api}
     end
   end
 
-  @spec list(GenServer.server()) :: [{String.t(), %Entry{}}]
+  @spec list(GenServer.server()) :: [{String.t(), Entry.t()}]
   def list(server) do
     server
     |> GenServer.call(:table)
-    |> :ets.select([{{:"$1", :"$2", :_}, [], [{{:"$1", :"$2"}}]}])
-    |> Enum.sort()
+    |> :ets.tab2list()
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {name, _store_ref, _config, _cache} = row -> {name, entry(row)} end)
   end
 
+  defp entry({_name, {store, ref}, config, cache}),
+    do: %Entry{store: store, ref: ref, config: config, meta: cache}
+
   @doc """
-  Projected read for the per-call hot paths (I3): each API's spec
-  pre-encoded to JSON at registration — a refc binary, so reads share it
-  rather than copy it — plus its model-visible `sandbox_globals`. Sorted by
-  API name. Unlike `list/1`, this never copies full artifacts out of ETS,
-  which costs tens of ms per call on multi-MB specs.
+  Projected read for the per-call hot paths (I3): each API's slim search
+  index pre-encoded to JSON at registration — a refc binary, so reads share
+  it rather than copy it — plus its model-visible `sandbox_globals`. Sorted
+  by API name.
+
+  Unlike `list/1` this reads three fields out of the cached map instead of
+  the map itself, so a tool call does not copy an index of thousands of
+  `%OperationSummary{}`s out of ETS to splice one binary.
   """
   @spec sandbox_meta(GenServer.server()) :: [
           {String.t(),
            %{
-             spec_json: String.t(),
+             index_json: String.t(),
              sandbox_globals: map(),
              auto_idempotency_header: String.t() | nil
            }}
@@ -101,45 +243,45 @@ defmodule OapiCodemode.Registry do
   def sandbox_meta(server) do
     server
     |> GenServer.call(:table)
-    |> :ets.select([{{:"$1", :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
+    |> :ets.select([
+      {{:"$1", :_, :_, :"$2"}, [],
+       [
+         {{:"$1", {:map_get, :index_json, :"$2"}, {:map_get, :sandbox_globals, :"$2"},
+           {:map_get, :auto_idempotency_header, :"$2"}}}
+       ]}
+    ])
     |> Enum.sort()
+    |> Enum.map(fn {name, index_json, sandbox_globals, auto_idempotency_header} ->
+      {name,
+       %{
+         index_json: index_json,
+         sandbox_globals: sandbox_globals,
+         auto_idempotency_header: auto_idempotency_header
+       }}
+    end)
   end
 
   @impl true
   def init(_opts) do
-    {:ok, %{table: :ets.new(:oapi_codemode_registry, [:set, :protected, read_concurrency: true])}}
+    {:ok,
+     %{
+       table: :ets.new(:oapi_codemode_registry, [:set, :protected, read_concurrency: true]),
+       private_store: nil
+     }}
   end
 
   @impl true
-  def handle_call({:register, name, artifact, config}, _from, state) do
-    case resolve_base_url(artifact, config) do
-      nil ->
-        {:reply, {:error, :no_base_url}, state}
-
-      base_url ->
-        config = %{
-          config
-          | base_url: base_url,
-            auto_idempotency_header: downcase_or_nil(config.auto_idempotency_header)
-        }
-
-        entry = %Entry{artifact: artifact, config: config}
-
-        meta = %{
-          spec_json: Jason.encode!(artifact.spec),
-          sandbox_globals: config.sandbox_globals,
-          auto_idempotency_header: config.auto_idempotency_header
-        }
-
-        :ets.insert(state.table, {name, entry, meta})
-        {:reply, :ok, state}
-    end
+  def handle_call({:register, name, store_ref, config, cache}, _from, state) do
+    :ets.insert(state.table, {name, store_ref, config, cache})
+    {:reply, :ok, state}
   end
 
   def handle_call(:table, _from, state), do: {:reply, state.table, state}
 
-  defp resolve_base_url(artifact, config),
-    do: config.base_url || artifact.default_base_url
+  def handle_call(:private_store, _from, state) do
+    store = state.private_store || {ETS, ETS.new()}
+    {:reply, store, %{state | private_store: store}}
+  end
 
   defp downcase_or_nil(nil), do: nil
   defp downcase_or_nil(name), do: String.downcase(name)

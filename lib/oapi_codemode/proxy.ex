@@ -18,7 +18,7 @@ defmodule OapiCodemode.Proxy do
 
   require Logger
 
-  alias OapiCodemode.{ApiConfig, Credentials}
+  alias OapiCodemode.{ApiConfig, Credentials, Operation, Resolve}
   alias OapiCodemode.Ingest.Normalize
   alias OapiCodemode.Proxy.{Matcher, Query, Validator}
   alias OapiCodemode.Registry.Entry
@@ -192,10 +192,22 @@ defmodule OapiCodemode.Proxy do
   defp emit(start, event, meta),
     do: :telemetry.execute(event, %{duration: System.monotonic_time() - start}, meta)
 
+  # Matching reads the registry's cached index — id, method and segments are
+  # all it needs — and only the operation it picked is read from the store,
+  # with its `$ref`s resolved to what a request needs (parameters and body;
+  # responses are `describe`'s business). One operation's schemas, not a
+  # dereferenced document.
   defp match(entry, method, path) do
-    case Matcher.match(entry.artifact.operations, method, path) do
-      {:ok, op, params} ->
-        {:ok, op, params}
+    with {:ok, summary, params} <- match_index(entry, method, path),
+         {:ok, op} <- resolve(entry, summary) do
+      {:ok, op, params}
+    end
+  end
+
+  defp match_index(entry, method, path) do
+    case Matcher.match(entry.meta.summaries, method, path) do
+      {:ok, summary, params} ->
+        {:ok, summary, params}
 
       {:error, {:no_match, suggestions}} ->
         {:error,
@@ -205,6 +217,23 @@ defmodule OapiCodemode.Proxy do
              "no operation matches #{String.upcase(method)} #{path}. Nearest: " <>
                Enum.join(suggestions, ", ")
          }}
+    end
+  end
+
+  # The index said this operation exists, so a store that cannot produce it
+  # is our storage failing, not the model's request — a fixed message, with
+  # the reason logged rather than returned (`Resolve` errors are the store's
+  # own and may name internals).
+  defp resolve(entry, summary) do
+    case Resolve.operation(entry.store, entry.ref, summary.id, for: :request) do
+      {:ok, resolved} ->
+        {:ok, struct!(Operation, resolved)}
+
+      {:error, reason} ->
+        Logger.error("oapi_codemode: resolving #{summary.id} failed: #{inspect(reason)}")
+
+        {:error,
+         %{phase: :resolve, message: "operation #{summary.id} could not be read from the spec"}}
     end
   end
 
@@ -295,7 +324,7 @@ defmodule OapiCodemode.Proxy do
         scheme
 
       name_or_nil ->
-        schemes = entry.artifact.security_schemes
+        schemes = entry.meta.security_schemes
 
         name =
           name_or_nil ||

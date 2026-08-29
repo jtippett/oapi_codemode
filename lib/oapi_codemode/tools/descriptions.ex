@@ -12,50 +12,44 @@ defmodule OapiCodemode.Tools.Descriptions do
   @spec search([{String.t(), struct()}]) :: String.t()
   def search(entries) do
     """
-    Search the OpenAPI specs of the registered APIs by running JavaScript
-    against them. All $refs are pre-resolved inline (circular refs appear as
-    {"$circular": "Name"}). Submit an async arrow function; whatever it
-    returns is your result. Only what you return enters your context.
+    Search the registered APIs' operation indexes by running JavaScript over
+    them. Each API is an array of operations — method, path, summary, tags
+    and parameter names, no schemas. Submit an async arrow function;
+    whatever it returns is your result. Only what you return enters your
+    context.
 
     Registered APIs:
     #{Enum.map_join(entries, "\n", &api_line/1)}
 
     Types:
 
-    interface OperationInfo {
+    interface Operation {
+      id: string;              // the spec's operationId
+      method: string;          // lowercase: "get", "post", ...
+      path: string;            // e.g. "/pets/{petId}"
       summary?: string;
-      description?: string;
-      tags?: string[];
-      parameters?: Array<{ name: string; in: string; required?: boolean; schema?: unknown; description?: string }>;
-      requestBody?: { required?: boolean; content?: Record<string, { schema?: unknown }> };
-      responses?: Record<string, { description?: string; content?: Record<string, { schema?: unknown }> }>;
+      tags: string[];
+      params: Array<{ name: string; in: string; required: boolean }>;
     }
 
-    interface PathItem {
-      get?: OperationInfo; post?: OperationInfo; put?: OperationInfo;
-      patch?: OperationInfo; delete?: OperationInfo;
-    }
-
-    declare const specs: Record<string, { info: {title: string, description?: string}, paths: Record<string, PathItem> }>;
+    declare const specs: Record<string, Operation[]>;
 
     Examples:
 
     // Find operations by keyword across all APIs
     async () => {
       const results = [];
-      for (const [apiName, spec] of Object.entries(specs)) {
-        for (const [path, methods] of Object.entries(spec.paths)) {
-          for (const [method, op] of Object.entries(methods)) {
-            const text = `${op.summary ?? ""} ${op.description ?? ""} ${(op.tags ?? []).join(" ")}`.toLowerCase();
-            if (text.includes("pet")) results.push({ api: apiName, method: method.toUpperCase(), path, summary: op.summary });
-          }
+      for (const [apiName, operations] of Object.entries(specs)) {
+        for (const op of operations) {
+          const text = `${op.id} ${op.summary ?? ""} ${op.tags.join(" ")} ${op.path}`.toLowerCase();
+          if (text.includes("pet")) results.push({ api: apiName, method: op.method.toUpperCase(), path: op.path, summary: op.summary });
         }
       }
       return results;
     }
 
-    // Get one endpoint's request body schema (refs already resolved)
-    async () => specs.petstore.paths["/pets"].post?.requestBody
+    // What one operation takes
+    async () => specs.petstore.find(op => op.id === "createPet")?.params
     """
   end
 
@@ -188,8 +182,8 @@ defmodule OapiCodemode.Tools.Descriptions do
   end
 
   defp api_line({name, entry}) do
-    title = entry.artifact.title || name
-    "- specs.#{name} — #{title}. Tags: #{tags(entry.artifact.tags)}"
+    title = entry.meta.title || name
+    "- specs.#{name} — #{title}. Tags: #{tags(entry.meta.tags)}"
   end
 
   defp tags(tags) when length(tags) > @max_tags do

@@ -55,6 +55,39 @@ defmodule OapiCodemode.SpecStore.ETS do
     end
   end
 
+  @doc """
+  Deletes one projection's rows, and the canonical bytes if it was the last
+  version holding them.
+
+  Not an `OapiCodemode.SpecStore` callback, and deliberately not: a store is
+  append-only in the version dimension precisely so a ref handed out earlier
+  keeps reading what it always read, and a host's own store owns its own
+  retention. This exists for the one store whose lifetime the library owns —
+  `OapiCodemode.Registry`'s private table, where re-registering an api name
+  through `OapiCodemode.ingest_and_register/4` supersedes the projection that
+  name held and nothing would otherwise ever free it. Deleting a ref some
+  registration still reads is the caller's mistake to avoid; the registry
+  checks before it calls.
+
+  `{:meta, ref}` goes first, so a concurrent reader sees `:not_found` rather
+  than half a projection — `put/2`'s write order, reversed.
+  """
+  @spec delete_projection(:ets.table(), SpecStore.ref()) :: :ok
+  def delete_projection(table, {spec_id, _version} = ref) do
+    :ets.delete(table, {:meta, ref})
+    :ets.delete(table, {:index, ref})
+    :ets.match_delete(table, {{:operation, ref, :_}, :_})
+    :ets.match_delete(table, {{:component, ref, :_, :_}, :_})
+
+    # The canonical bytes are keyed by document, not by projection, so they
+    # outlive one version — but only while another version still names them.
+    if :ets.match(table, {{:meta, {spec_id, :"$1"}}, :_}) == [] do
+      :ets.delete(table, {:canonical, spec_id})
+    end
+
+    :ok
+  end
+
   @impl SpecStore
   def meta(table, ref), do: fetch(table, {:meta, ref})
 

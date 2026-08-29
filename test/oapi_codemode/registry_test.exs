@@ -318,6 +318,84 @@ defmodule OapiCodemode.RegistryTest do
       assert entry.store == store
       assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, entry.ref)
     end
+
+    # Nothing else ever frees the private store, and a host that re-registers
+    # an edited spec on every deploy — or on a file watch — would otherwise
+    # accumulate a whole projection per edit for the life of the process.
+    test "re-registering an api name frees the projection it superseded", %{reg: reg} do
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+      {:ok, %{store: {ETS, table} = store, ref: old_ref}} = Registry.lookup(reg, "petstore")
+
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", one_op_spec())
+      {:ok, %{ref: new_ref}} = Registry.lookup(reg, "petstore")
+
+      refute new_ref == old_ref
+      assert {:error, :not_found} = SpecStore.meta(store, old_ref)
+      assert {:error, :not_found} = SpecStore.index(store, old_ref)
+      assert {:error, :not_found} = SpecStore.operation(store, old_ref, "getPet")
+      assert {:ok, %Meta{title: "One"}} = SpecStore.meta(store, new_ref)
+
+      # Not just the keyed rows: the operation and component rows and the
+      # canonical bytes go too, so the table is what it would have been had
+      # the superseded document never been registered at all.
+      fresh = start_supervised!({Registry, name: nil}, id: :fresh)
+      :ok = OapiCodemode.ingest_and_register(fresh, "petstore", one_op_spec())
+      {ETS, fresh_table} = Registry.private_store(fresh)
+      assert :ets.info(table, :size) == :ets.info(fresh_table, :size)
+    end
+
+    test "re-registering the same document keeps it", %{reg: reg} do
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+      {:ok, %{store: store, ref: ref}} = Registry.lookup(reg, "petstore")
+
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+
+      assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
+    end
+
+    # Two api names may be registered from one document, which is one ref.
+    test "a projection another api name still reads is kept", %{reg: reg} do
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+      {:ok, %{store: store, ref: ref}} = Registry.lookup(reg, "petstore")
+      :ok = Registry.register(reg, "pets_too", {store, ref}, %ApiConfig{})
+
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", one_op_spec())
+
+      assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
+      assert {:ok, _op} = SpecStore.operation(store, ref, "getPet")
+    end
+
+    # Collection happens after the new row lands, so a registration that never
+    # gets that far cannot free the projection the name is still serving.
+    test "a refused registration frees nothing", %{reg: reg} do
+      :ok = OapiCodemode.ingest_and_register(reg, "petstore", Fixtures.clean_3_1())
+      {:ok, %{store: store, ref: ref}} = Registry.lookup(reg, "petstore")
+
+      assert {:error, {:invalid_idempotency_header, "Authorization"}} =
+               OapiCodemode.ingest_and_register(reg, "petstore", one_op_spec(),
+                 auto_idempotency_header: "Authorization"
+               )
+
+      assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
+      assert {:ok, entry} = Registry.lookup(reg, "petstore")
+      assert entry.ref == ref
+    end
+
+    # A host's own store is the host's retention policy. The registry collects
+    # only the one store whose lifetime it owns.
+    test "a store the registry does not own is never collected", %{
+      reg: reg,
+      spec: {{ETS, table} = store, ref}
+    } do
+      :ok = Registry.register(reg, "petstore", {store, ref}, %ApiConfig{})
+
+      {:ok, decomposed} = Ingest.decompose(one_op_spec())
+      {:ok, other_ref} = SpecStore.put(store, decomposed)
+      :ok = Registry.register(reg, "petstore", {store, other_ref}, %ApiConfig{})
+
+      assert {:ok, %Meta{title: "Petstore"}} = SpecStore.meta(store, ref)
+      assert :ets.member(table, {:operation, ref, "getPet"})
+    end
   end
 
   defp one_op_spec do

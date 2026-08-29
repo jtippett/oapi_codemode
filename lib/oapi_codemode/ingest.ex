@@ -67,6 +67,13 @@ defmodule OapiCodemode.Ingest do
   search index into the sandbox, so that the `index_bytes` measured at
   ingest are the bytes actually spliced. Two independent copies of this
   shape would let the cap enforced here guard a number nobody sees.
+
+  A parameter whose identity could not be resolved — a `$ref` that dangles,
+  or hops past the limit — is left out. Its name and location are unknowable,
+  so it is nothing the model can search for and nothing the proxy can match
+  on; an entry of three nulls would only claim the operation takes a
+  parameter nobody can name. The stored `parameters` list still carries the
+  `$ref` verbatim, so a document that later resolves loses nothing.
   """
   @spec index_entry(Operation.t()) :: map()
   def index_entry(%Operation{} = op) do
@@ -76,7 +83,7 @@ defmodule OapiCodemode.Ingest do
       "path" => op.path,
       "summary" => op.summary,
       "tags" => op.tags,
-      "params" => op.param_index
+      "params" => Enum.filter(op.param_index, & &1["name"])
     }
   end
 

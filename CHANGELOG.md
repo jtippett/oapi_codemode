@@ -37,7 +37,11 @@
   `{spec_id, decomposer_version}` a `put/2` returned — and the registry holds
   that binding plus the runtime `ApiConfig` and a small cache (the slim index,
   pre-encoded for the sandbox, plus title, tags and security schemes). No spec
-  bytes live in the registry. Registration reads the store exactly twice
+  bytes live in the registry, with one exception: `ingest_and_register/4` puts
+  into a library-private ETS store the registry process owns (below), and those
+  bytes are a store's, not a registration's — re-registering an api name
+  through it frees the projection that name superseded. Registration reads the
+  store exactly twice
   (`meta/2`, `index/2`) and refuses, rather than degrading, when: neither the
   config nor the document names a base URL (`:no_base_url`), the slim index
   exceeds 8 MB (`:index_too_large`), the ref names a `decomposer_version` this

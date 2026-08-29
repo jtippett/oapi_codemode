@@ -3,7 +3,9 @@ defmodule OapiCodemode.Registry do
   Binds api names to `{store, ref}` plus per-API config, in ETS. No
   persistence: hosts re-register at boot from wherever their specs live.
 
-  A registration holds no spec bytes. It reads the `OapiCodemode.SpecStore`
+  A registration holds no spec bytes of its own — the one exception being
+  the private store below, which is a store the registry *is*, not bytes a
+  registration holds. It reads the `OapiCodemode.SpecStore`
   exactly twice, both at registration — `meta/2`, which is where a missing
   `ApiConfig.base_url` falls back to the document's default server and
   where tool descriptions get title and tags, and `index/2`, the slim
@@ -272,7 +274,9 @@ defmodule OapiCodemode.Registry do
 
   @impl true
   def handle_call({:register, name, store_ref, config, cache}, _from, state) do
+    superseded = :ets.lookup(state.table, name)
     :ets.insert(state.table, {name, store_ref, config, cache})
+    collect(state, superseded)
     {:reply, :ok, state}
   end
 
@@ -281,6 +285,35 @@ defmodule OapiCodemode.Registry do
   def handle_call(:private_store, _from, state) do
     store = state.private_store || {ETS, ETS.new()}
     {:reply, store, %{state | private_store: store}}
+  end
+
+  # The private store is the one store whose lifetime the registry owns, so
+  # it is the one store the registry may collect. Re-registering an api name
+  # through `ingest_and_register/4` supersedes the projection that name held;
+  # without this, every re-registration of an edited spec left a whole
+  # projection of the previous one in the table for the life of the process.
+  #
+  # Only after the new row is in: a registration that fails never reaches
+  # here, so a live projection is never freed on a refusal. And only when no
+  # other name still reads it — two APIs may be registered from the same
+  # document, which is the same ref.
+  defp collect(state, [{_name, {store, ref} = binding, _config, _cache}]) do
+    if store == state.private_store and not referenced?(state, binding) do
+      {ETS, handle} = store
+      ETS.delete_projection(handle, ref)
+    end
+
+    :ok
+  end
+
+  defp collect(_state, []), do: :ok
+
+  # One row per api name, so this is a handful of tuples — cheaper to read
+  # and to reason about than a match spec around a nested literal binding.
+  defp referenced?(state, binding) do
+    state.table
+    |> :ets.tab2list()
+    |> Enum.any?(fn {_name, other, _config, _cache} -> other == binding end)
   end
 
   defp downcase_or_nil(nil), do: nil

@@ -590,7 +590,11 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
       assert operation.param_index == [%{"name" => "id", "in" => "path", "required" => true}]
     end
 
-    test "a dangling parameter $ref yields a nameless identity rather than raising" do
+    # Lenient-ignore, and then kept out of the index: the identity is
+    # unknowable, so there is nothing for the model to search for or the proxy
+    # to match on. The `$ref` survives in `parameters` for a resolve that has
+    # the target.
+    test "a dangling parameter $ref does not raise, and is not indexed" do
       spec =
         put_in(@param_spec, ["paths", "/things/{id}", "get", "parameters"], [
           %{"$ref" => "#/components/parameters/Missing"}
@@ -600,6 +604,11 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
       operation = op(decomposed, "getThing")
 
       assert %{"name" => nil, "in" => nil, "required" => false} in operation.param_index
+      assert %{"$ref" => "#/components/parameters/Missing"} in operation.parameters
+
+      assert Ingest.index_entry(operation)["params"] == [
+               %{"name" => "id", "in" => "path", "required" => true}
+             ]
     end
   end
 

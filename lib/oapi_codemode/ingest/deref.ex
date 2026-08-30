@@ -18,6 +18,12 @@ defmodule OapiCodemode.Ingest.Deref do
   without producing a `$circular` marker anywhere inside it — a cycle-hitting
   expansion is stack-dependent (its shape depends on which refs are currently
   being expanded above it) and must be recomputed for every call site.
+
+  One sanctioned production caller exists for the length of Gentility's
+  release A: `Integrations.ingest_spec/1` measures the dereferenced size at
+  acceptance so pre-A nodes never meet a document they cannot expand. That
+  call dies with the legacy jsonb columns in release B; after that this is
+  tests-only again.
   """
 
   alias OapiCodemode.Pointer

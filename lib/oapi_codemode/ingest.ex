@@ -238,11 +238,24 @@ defmodule OapiCodemode.Ingest do
     raw = components_map(doc)
 
     for kind <- @component_kinds,
-        entries = raw[kind],
-        is_map(entries) and entries != %{},
+        entries = storable_entries(raw[kind]),
+        entries != %{},
         into: %{},
         do: {kind, entries}
   end
+
+  # A component written as JSON `null` is not a component: there is nothing to
+  # resolve a `$ref` to, and a store's component value is not nullable, so
+  # keeping it would turn a dirty document into a write error on a
+  # tenant-facing door. Lenient-ignore policy, same as `components_map/1`:
+  # drop the entry, keep the rest of the document.
+  #
+  # Only `null`. `true` and `false` are legal JSON Schemas in OpenAPI 3.1
+  # ("anything" and "nothing"), so they are components and they stay.
+  defp storable_entries(entries) when is_map(entries),
+    do: Map.reject(entries, fn {_name, json} -> is_nil(json) end)
+
+  defp storable_entries(_), do: %{}
 
   # `components` can be any wrong-shape JSON value on a tenant-uploaded
   # spec (a string, a list, ...). Lenient-ignore policy: treat anything but

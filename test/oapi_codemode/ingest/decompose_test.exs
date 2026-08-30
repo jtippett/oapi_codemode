@@ -709,6 +709,35 @@ defmodule OapiCodemode.Ingest.DecomposeTest do
 
       assert decomposed.components == %{}
     end
+
+    test "a null component is dropped, a boolean schema is kept" do
+      decomposed =
+        decompose!(
+          json(
+            spec(%{
+              "components" => %{
+                "schemas" => %{
+                  "Bad" => nil,
+                  "Anything" => true,
+                  "Nothing" => false,
+                  "Pet" => %{"type" => "object"}
+                },
+                "responses" => %{"Gone" => nil}
+              }
+            })
+          )
+        )
+
+      # `null` has nothing a `$ref` could resolve to, and a store's component
+      # value is not nullable — so the entry goes, and a kind left empty by the
+      # drop goes with it.
+      assert Map.keys(decomposed.components) == ["schemas"]
+      assert Map.keys(decomposed.components["schemas"]) |> Enum.sort() == ~w(Anything Nothing Pet)
+
+      # `true`/`false` are legal JSON Schemas in 3.1, not holes.
+      assert decomposed.components["schemas"]["Anything"] == true
+      assert decomposed.components["schemas"]["Nothing"] == false
+    end
   end
 
   describe "path item references" do

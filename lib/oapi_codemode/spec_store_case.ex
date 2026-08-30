@@ -245,6 +245,23 @@ defmodule OapiCodemode.SpecStoreCase do
                  ] == %{"$ref" => "#/components/schemas/Widget"}
         end
 
+        test "a boolean schema round-trips; a null component was never stored" do
+          store = store_fixture()
+          {:ok, ref} = SpecStore.put(store, decomposed())
+
+          keys = [{"schemas", "Anything"}, {"schemas", "Null"}]
+          assert {:ok, components} = SpecStore.components(store, ref, keys)
+
+          # OpenAPI 3.1 lets a schema be a bare boolean, so a store must hold
+          # one — `true` is "anything", not a missing component.
+          assert components[{"schemas", "Anything"}] == true
+
+          # A component written as JSON `null` is dropped at decompose, so
+          # there is nothing here to hand back. A store that stored it instead
+          # would be writing a hole into a value nobody can resolve.
+          refute Map.has_key?(components, {"schemas", "Null"})
+        end
+
         test "component names the store does not hold are absent, not errors" do
           store = store_fixture()
           {:ok, ref} = SpecStore.put(store, decomposed())
@@ -458,8 +475,10 @@ defmodule OapiCodemode.SpecStoreCase do
   `requestBody` whose *media type object* is a Reference Object (the two
   shapes a store has to keep verbatim rather than extract from), refs into
   `components` from a response, a document-level security requirement and a
-  resolved security scheme, an array to walk under `paths`, and one operation
-  carrying every coerced scalar field.
+  resolved security scheme, an array to walk under `paths`, one operation
+  carrying every coerced scalar field, a bare-boolean schema (legal in 3.1, so
+  a store has to hold it) and a `null` schema (which decompose drops, so no
+  store ever sees it).
   """
   @spec decomposed() :: OapiCodemode.Decomposed.t()
   def decomposed do
@@ -487,7 +506,9 @@ defmodule OapiCodemode.SpecStoreCase do
           }
         },
         "schemas": {
-          "Widget": { "type": "object", "properties": { "name": { "type": "string" } } }
+          "Widget": { "type": "object", "properties": { "name": { "type": "string" } } },
+          "Anything": true,
+          "Null": null
         },
         "requestBodies": {
           "WidgetBody": {

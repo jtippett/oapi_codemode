@@ -11,7 +11,7 @@ defmodule OapiCodemode do
   See docs/plans/2026-08-16-openapi-search-execute-design.md for the design.
   """
 
-  alias OapiCodemode.{ApiConfig, Ingest, Registry, SpecStore, Tools}
+  alias OapiCodemode.{ApiConfig, Ingest, Registry, Resolve, SpecStore, Tools}
 
   @doc """
   Take a raw spec apart into `%OapiCodemode.Decomposed{}`, ready to `put`
@@ -40,6 +40,46 @@ defmodule OapiCodemode do
   def register(registry, name, {store, ref}, config_opts \\ []) do
     with {:ok, config} <- build_config(config_opts) do
       Registry.register(registry, name, {store, ref}, config)
+    end
+  end
+
+  @doc """
+  Every operation of a registered API, in document order, `$ref`s resolved.
+
+  For a host that builds something from the operations themselves — one typed
+  tool per operation, say — next to or instead of the two codemode tools. Each
+  is what `OapiCodemode.Resolve.operation/4` returns for `:request`: a plain
+  map with `id`, `method`, `path`, `segments`, `summary`, `description`,
+  `tags`, resolved `parameters` and resolved `request_body`. Responses are not
+  read.
+
+  `:max_bytes` bounds each operation's resolved schemas (default: the API's
+  `max_resolve_bytes`). This resolves the whole API, so call it once per
+  registration and keep the result rather than once per request.
+  """
+  @spec operations(GenServer.server(), String.t(), max_bytes: pos_integer() | :infinity) ::
+          {:ok, [map()]} | {:error, :unknown_api | term()}
+  def operations(registry, name, opts \\ []) do
+    with {:ok, entry} <- Registry.lookup(registry, name) do
+      max_bytes = Keyword.get(opts, :max_bytes, entry.config.max_resolve_bytes)
+      resolve_all(entry, max_bytes)
+    end
+  end
+
+  defp resolve_all(entry, max_bytes) do
+    entry.cache.summaries
+    |> Enum.reduce_while([], fn summary, done ->
+      case Resolve.operation(entry.store, entry.ref, summary.id,
+             for: :request,
+             max_bytes: max_bytes
+           ) do
+        {:ok, operation} -> {:cont, [operation | done]}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:error, _reason} = error -> error
+      operations -> {:ok, Enum.reverse(operations)}
     end
   end
 

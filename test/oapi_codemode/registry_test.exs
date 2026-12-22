@@ -484,4 +484,37 @@ defmodule OapiCodemode.RegistryTest do
       }
     })
   end
+
+  describe "reads and the registry process" do
+    # The host's readers are other processes, and a registration elsewhere must
+    # not make them wait. A suspended process answers no call, so these reads
+    # can only have come straight from the table.
+    test "reads by name do not wait for the registry process", %{spec: spec} do
+      start_supervised!({Registry, name: BusyRegistry}, id: BusyRegistry)
+      :ok = Registry.register(BusyRegistry, "petstore", spec, %ApiConfig{})
+      :ok = :sys.suspend(BusyRegistry)
+
+      assert {:ok, %{cache: %{title: "Petstore"}}} = Registry.lookup(BusyRegistry, "petstore")
+      assert [{"petstore", _entry}] = Registry.list(BusyRegistry)
+      assert [{"petstore", %{index_json: _}}] = Registry.sandbox_meta(BusyRegistry)
+
+      :ok = :sys.resume(BusyRegistry)
+    end
+
+    test "a registry that is not running reads as empty, by name and by pid", %{spec: spec} do
+      pid = start_supervised!({Registry, name: StoppedRegistry}, id: StoppedRegistry)
+      :ok = Registry.register(StoppedRegistry, "petstore", spec, %ApiConfig{})
+      :ok = stop_supervised!(StoppedRegistry)
+
+      for server <- [StoppedRegistry, pid] do
+        assert Registry.lookup(server, "petstore") == {:error, :unknown_api}
+        assert Registry.list(server) == []
+        assert Registry.sandbox_meta(server) == []
+      end
+    end
+
+    test "registering into a registry that is not running still exits", %{spec: spec} do
+      assert {:noproc, _} = catch_exit(Registry.register(NoRegistry, "p", spec, %ApiConfig{}))
+    end
+  end
 end

@@ -46,6 +46,75 @@ defmodule OapiCodemodeTest do
     assert {:error, :unknown_api} = OapiCodemode.Registry.lookup(reg, "petstore")
   end
 
+  describe "operations/3" do
+    setup do
+      reg = start_supervised!({OapiCodemode.Registry, name: nil})
+
+      spec =
+        Jason.encode!(%{
+          "openapi" => "3.1.0",
+          "info" => %{"title" => "Pets"},
+          "servers" => [%{"url" => "https://pets.example.com"}],
+          "components" => %{
+            "schemas" => %{
+              "Name" => %{"type" => "string"},
+              "Pet" => %{"properties" => %{"name" => %{"$ref" => "#/components/schemas/Name"}}}
+            }
+          },
+          "paths" => %{
+            "/a" => %{"get" => %{"operationId" => "listPets", "tags" => ["pets"]}},
+            "/b/{id}" => %{
+              "put" => %{
+                "operationId" => "putPet",
+                "description" => "Replaces a pet.",
+                "parameters" => [
+                  %{
+                    "name" => "id",
+                    "in" => "path",
+                    "required" => true,
+                    "schema" => %{"$ref" => "#/components/schemas/Name"}
+                  }
+                ],
+                "requestBody" => %{
+                  "content" => %{
+                    "application/json" => %{
+                      "schema" => %{"$ref" => "#/components/schemas/Pet"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        })
+
+      :ok = OapiCodemode.ingest_and_register(reg, "pets", spec, [])
+      %{reg: reg}
+    end
+
+    test "answers every operation in document order with its refs resolved", %{reg: reg} do
+      assert {:ok, [%{id: "listPets", tags: ["pets"]}, put]} =
+               OapiCodemode.operations(reg, "pets")
+
+      assert %{method: "put", segments: ["b", {:param, "id"}], description: "Replaces a pet."} =
+               put
+
+      assert [%{"name" => "id", "schema" => %{"type" => "string"}}] = put.parameters
+
+      assert put.request_body["schema"] == %{
+               "properties" => %{"name" => %{"type" => "string"}}
+             }
+    end
+
+    test "bounds each operation, not the API", %{reg: reg} do
+      assert {:ok, [%{id: "listPets"}, put]} = OapiCodemode.operations(reg, "pets", max_bytes: 1)
+      assert put.request_body["schema"] == %{"$truncated" => true}
+    end
+
+    test "refuses an API nobody registered", %{reg: reg} do
+      assert OapiCodemode.operations(reg, "nope") == {:error, :unknown_api}
+    end
+  end
+
   test "tools/1 delegates to Tools.definitions" do
     reg = start_supervised!({OapiCodemode.Registry, name: nil})
 

@@ -39,10 +39,18 @@ defmodule OapiCodemode.Registry do
   should not queue fifty round trips behind one mailbox. Only the ETS write
   is a `GenServer.call`, because the table is `:protected`.
 
-  Reads pay one GenServer.call to fetch the table ref — deliberate: lookups
-  happen a handful of times per LLM tool call, so the hop is noise next to
-  the LLM turn and the upstream HTTP request, and it keeps unnamed
-  per-test registries isolated (a :named_table would not).
+  Reads through a registry's *name* never touch the registry process: the
+  table carries the same name, so `lookup/2`, `list/1` and `sandbox_meta/1`
+  are plain ETS reads that cannot queue behind a registration. A registry
+  addressed by pid (`name: nil`, the per-test and per-tenant shape) has no
+  name to find its table by, and pays one `GenServer.call` for it.
+
+  A registry that is not running reads as an empty one, by name or by pid:
+  `{:error, :unknown_api}` and `[]`. A host's readers usually outlive its
+  registry at shutdown and across a restart, and "nothing is registered" is
+  both true then and an answer they already handle; an exit would take the
+  reader down with the registry. Writes (`register/4`) still exit, because a
+  registration that went nowhere is a bug.
   """
 
   use GenServer
@@ -74,10 +82,12 @@ defmodule OapiCodemode.Registry do
   # registration rather than at the first tool call.
   @max_index_bytes 8 * 1024 * 1024
 
+  @table_opts [:set, :protected, read_concurrency: true]
+
   def start_link(opts) do
-    {name, opts} = Keyword.pop(opts, :name, __MODULE__)
+    name = Keyword.get(opts, :name, __MODULE__)
     gen_opts = if name, do: [name: name], else: []
-    GenServer.start_link(__MODULE__, opts, gen_opts)
+    GenServer.start_link(__MODULE__, name, gen_opts)
   end
 
   # The api name is used verbatim as a JS identifier inside the sandbox:
@@ -245,9 +255,7 @@ defmodule OapiCodemode.Registry do
 
   @spec lookup(GenServer.server(), String.t()) :: {:ok, Entry.t()} | {:error, :unknown_api}
   def lookup(server, api_name) do
-    table = GenServer.call(server, :table)
-
-    case :ets.lookup(table, api_name) do
+    case read(server, &:ets.lookup(&1, api_name)) do
       [row] -> {:ok, entry(row)}
       [] -> {:error, :unknown_api}
     end
@@ -256,8 +264,7 @@ defmodule OapiCodemode.Registry do
   @spec list(GenServer.server()) :: [{String.t(), Entry.t()}]
   def list(server) do
     server
-    |> GenServer.call(:table)
-    |> :ets.tab2list()
+    |> read(&:ets.tab2list/1)
     |> Enum.sort_by(&elem(&1, 0))
     |> Enum.map(fn {name, _store_ref, _config, _cache} = row -> {name, entry(row)} end)
   end
@@ -285,14 +292,15 @@ defmodule OapiCodemode.Registry do
         ]
   def sandbox_meta(server) do
     server
-    |> GenServer.call(:table)
-    |> :ets.select([
-      {{:"$1", :_, :_, :"$2"}, [],
-       [
-         {{:"$1", {:map_get, :index_json, :"$2"}, {:map_get, :sandbox_globals, :"$2"},
-           {:map_get, :auto_idempotency_header, :"$2"}}}
-       ]}
-    ])
+    |> read(
+      &:ets.select(&1, [
+        {{:"$1", :_, :_, :"$2"}, [],
+         [
+           {{:"$1", {:map_get, :index_json, :"$2"}, {:map_get, :sandbox_globals, :"$2"},
+             {:map_get, :auto_idempotency_header, :"$2"}}}
+         ]}
+      ])
+    )
     |> Enum.sort()
     |> Enum.map(fn {name, index_json, sandbox_globals, auto_idempotency_header} ->
       {name,
@@ -304,14 +312,33 @@ defmodule OapiCodemode.Registry do
     end)
   end
 
-  @impl true
-  def init(_opts) do
-    {:ok,
-     %{
-       table: :ets.new(:oapi_codemode_registry, [:set, :protected, read_concurrency: true]),
-       private_store: nil
-     }}
+  # Every read goes through here, so "not running reads as empty" is decided
+  # once. The table can vanish between any check and the read, so the read
+  # itself is what is caught: `ArgumentError` is ETS's only word for a table
+  # that is not there. `nil` and `:undefined` are atoms that name nothing.
+  defp read(name, fun) when is_atom(name) and name not in [nil, :undefined] do
+    fun.(name)
+  rescue
+    ArgumentError -> []
   end
+
+  defp read(server, fun) do
+    fun.(GenServer.call(server, :table))
+  rescue
+    ArgumentError -> []
+  catch
+    :exit, {reason, {GenServer, :call, _}} when reason in [:noproc, :normal, :shutdown] -> []
+  end
+
+  @impl true
+  def init(name) do
+    {:ok, %{table: new_table(name), private_store: nil}}
+  end
+
+  defp new_table(name) when is_atom(name) and not is_nil(name),
+    do: :ets.new(name, [:named_table | @table_opts])
+
+  defp new_table(_unnamed_or_via), do: :ets.new(:oapi_codemode_registry, @table_opts)
 
   @impl true
   def handle_call({:register, name, store_ref, config, cache}, _from, state) do

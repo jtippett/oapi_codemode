@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0 — 2026-12-22
+
+Two things a host moving from 0.3 or 0.4 needed and 0.5.0 did not give it.
+Nothing stored changes: a `SpecStore` written for 0.5.0, and every projection
+in it, works as it is.
+
+### Added
+
+- `OapiCodemode.operations/3`: every operation of a registered API in document
+  order with its parameters and request body resolved, for a host that builds
+  one typed tool per operation. This is what reading
+  `entry.artifact.operations` was for before 0.5.0.
+
+### Changed
+
+- Reads through a registry's name (`lookup/2`, `list/1`, `sandbox_meta/1`) go
+  straight to ETS instead of asking the registry process for its table, so
+  they never wait behind it. A named registry's table now carries that name,
+  which must be free as an ETS table name too. A registry addressed by pid
+  still costs one call.
+- A registry that is not running reads as empty (`{:error, :unknown_api}`,
+  `[]`) instead of exiting the caller. Readers usually outlive the registry at
+  shutdown and across a restart. Registering into one still exits.
+
 ## 0.5.0 — 2026-08-30
 
 Specs are now stored decomposed and read lazily. Ingest no longer

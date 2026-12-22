@@ -29,7 +29,7 @@ credentials are attached host-side, after the JS has finished running.
 ```elixir
 def deps do
   [
-    {:oapi_codemode, "~> 0.5.0"},
+    {:oapi_codemode, "~> 0.6.0"},
     # the sandbox engine — ex_safejs is the one we use and prefer
     {:ex_safejs, "~> 0.3.1"}
   ]
@@ -184,6 +184,14 @@ the slim index alone exceeds 8 MB (`:index_too_large`), when the ref names a
 (`{:unknown_decomposer_version, version}`), and when the store's `index/2`
 does not encode to the `index_bytes` its own `meta/2` reported
 (`{:index_bytes_mismatch, spliced, reported}`).
+
+### Reading the operations yourself
+
+`OapiCodemode.operations(registry, "petstore")` answers every operation of a
+registered API with its parameters and request body resolved, for a host that
+also builds something of its own from them, such as one typed tool per
+operation. It resolves the whole API, so call it once after registering and
+keep the result.
 
 ## Search: filter the index, then describe
 

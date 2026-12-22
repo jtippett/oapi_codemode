@@ -51,6 +51,11 @@ defmodule OapiCodemode.Registry do
   both true then and an answer they already handle; an exit would take the
   reader down with the registry. Writes (`register/4`) still exit, because a
   registration that went nowhere is a bug.
+
+  A registry lives no longer than the process that called `start_link/1`,
+  however that process ends. A link alone would let a registry outlive an
+  owner that exits normally, and a host that starts one per run would then
+  keep every run's table. Start a registry meant to last under a supervisor.
   """
 
   use GenServer
@@ -87,7 +92,7 @@ defmodule OapiCodemode.Registry do
   def start_link(opts) do
     name = Keyword.get(opts, :name, __MODULE__)
     gen_opts = if name, do: [name: name], else: []
-    GenServer.start_link(__MODULE__, name, gen_opts)
+    GenServer.start_link(__MODULE__, {name, self()}, gen_opts)
   end
 
   # The api name is used verbatim as a JS identifier inside the sandbox:
@@ -331,8 +336,9 @@ defmodule OapiCodemode.Registry do
   end
 
   @impl true
-  def init(name) do
-    {:ok, %{table: new_table(name), private_store: nil}}
+  def init({name, owner}) do
+    Process.monitor(owner)
+    {:ok, %{table: new_table(name), private_store: nil, owner: owner}}
   end
 
   defp new_table(name) when is_atom(name) and not is_nil(name),
@@ -364,6 +370,14 @@ defmodule OapiCodemode.Registry do
     if store = state.private_store, do: collect_binding(state, {store, ref})
     {:reply, :ok, state}
   end
+
+  # The link has already taken the registry down for any other ending; this is
+  # the normal exit a link does not carry.
+  @impl true
+  def handle_info({:DOWN, _ref, :process, owner, _reason}, %{owner: owner} = state),
+    do: {:stop, :normal, state}
+
+  def handle_info(_message, state), do: {:noreply, state}
 
   # The private store is the one store whose lifetime the registry owns, so
   # it is the one store the registry may collect. Re-registering an api name

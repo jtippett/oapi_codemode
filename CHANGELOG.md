@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1 — 2026-12-22
+
+### Fixed
+
+- A registry stops when the process that started it exits normally. A link
+  does not carry a normal exit, so a host that starts an unnamed registry per
+  run kept every finished run's registry, and its cached index, until the node
+  restarted. A registry meant to last belongs under a supervisor; one started
+  from a short-lived process now ends with that process.
+
 ## 0.6.0 — 2026-12-22
 
 Two things a host moving from 0.3 or 0.4 needed and 0.5.0 did not give it.

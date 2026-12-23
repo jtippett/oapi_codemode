@@ -485,6 +485,44 @@ defmodule OapiCodemode.RegistryTest do
     })
   end
 
+  describe "the registry and its owner" do
+    # A link alone carries every exit but a normal one, which is how a process
+    # that finished its work ends.
+    test "a registry stops when its owner exits normally" do
+      {registry, ref} = registry_owned_by(fn -> :ok end)
+      assert_receive {:DOWN, ^ref, :process, ^registry, :normal}
+    end
+
+    test "a registry stops when its owner is shut down" do
+      {registry, ref} = registry_owned_by(fn -> exit(:shutdown) end)
+      assert_receive {:DOWN, ^ref, :process, ^registry, _reason}
+    end
+
+    test "a message the registry does not know leaves it running", %{reg: reg} do
+      send(reg, :stray)
+      assert Registry.list(reg) == []
+      assert Process.alive?(reg)
+    end
+
+    # The monitor is in place before the owner ends, so the reason is the
+    # registry's own rather than :noproc.
+    defp registry_owned_by(ending) do
+      test_pid = self()
+
+      owner =
+        spawn(fn ->
+          {:ok, registry} = Registry.start_link(name: nil)
+          send(test_pid, {:registry, registry})
+          receive do: (:end -> ending.())
+        end)
+
+      assert_receive {:registry, registry}
+      ref = Process.monitor(registry)
+      send(owner, :end)
+      {registry, ref}
+    end
+  end
+
   describe "reads and the registry process" do
     # The host's readers are other processes, and a registration elsewhere must
     # not make them wait. A suspended process answers no call, so these reads
